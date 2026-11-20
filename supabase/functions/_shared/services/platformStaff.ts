@@ -10,6 +10,7 @@ export const CAPS = [
   "accounts.view", "accounts.manage",
   "content.write", "content.publish",
   "communities.manage", "communities.moderate",
+  "desks.view", "desks.verify",
   "campaigns.create", "campaigns.approve", "campaigns.broadcast_all",
   "analytics.view", "audit.view",
 ] as const;
@@ -19,11 +20,12 @@ export const ROLE_CAPS: Record<StaffRole, readonly Cap[]> = {
   super_admin: CAPS,
   comms_admin: [
     "accounts.view", "accounts.manage", "content.write", "content.publish",
-    "communities.manage", "communities.moderate", "campaigns.create", "campaigns.approve",
+    "communities.manage", "communities.moderate", "desks.view", "desks.verify",
+    "campaigns.create", "campaigns.approve",
     "analytics.view", "audit.view",
   ],
   editor: ["accounts.view", "content.write", "campaigns.create", "analytics.view"],
-  moderator: ["communities.moderate"],
+  moderator: ["communities.moderate", "desks.view"],
   analyst: ["accounts.view", "analytics.view"],
 };
 

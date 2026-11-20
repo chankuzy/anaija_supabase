@@ -143,7 +143,7 @@ async function announceLive(supabase: SupabaseClient, a: Access, hostId: number,
     .eq("community_id", a.community.id).eq("announce_notify", true).neq("user_id", hostId).limit(2000);
   const ids = (data ?? []).map((m: any) => m.user_id as number);
   for (let i = 0; i < ids.length; i += 25) {
-    await Promise.all(ids.slice(i, i + 25).map((uid) => notify(supabase, {
+    await Promise.all(ids.slice(i, i + 25).map((uid: number) => notify(supabase, {
       recipient: uid, actor: hostId, kind: "session_live",
       groupKey: `session_live:${s.id}:${uid}`, dedupe: `session_live:${s.id}:${uid}`,
       community: a.community.id, payload: { community: a.community.name, slug: a.community.slug, title: s.title, code: s.code },

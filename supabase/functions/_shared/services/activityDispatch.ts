@@ -8,14 +8,23 @@ import { renderActivity, type Noun, type PostInfo } from "./activityCopy.ts";
 
 const MAX_ATTEMPTS = 5;
 const BACKOFF_MIN = [1, 2, 4, 8, 16];
+// One sweep claims up to SWEEP_LIMIT outbox rows and works through them SWEEP_CONCURRENCY at a time.
+// dispatchOne claims each row atomically (status update), so overlapping sweeps never send a push twice.
+const SWEEP_LIMIT = 200;
+const SWEEP_CONCURRENCY = 10;
 
 type Outcome = { status: "sent" | "suppressed" | "retry" | "dead"; reason?: string; error?: string };
 const supp = (reason: string): Outcome => ({ status: "suppressed", reason });
 
+// Notification kind -> the preference category that governs its push. Course Desk kinds have their own three switches.
 const PREF_TYPE: Record<string, string> = {
   like: "like", story_like: "like", milestone: "like", repost: "repost",
   comment: "comment", reply: "comment", mention: "comment",
   follow: "follow", follow_back: "follow", message: "message",
+  course_announcement: "course_updates", course_material: "course_updates", course_material_update: "course_updates",
+  course_event: "course_updates", course_event_change: "course_updates",
+  course_question: "course_discussions", course_answer: "course_discussions", course_reply: "course_discussions",
+  course_deadline: "course_reminders",
 };
 
 const clip = (s: string | null | undefined, n: number) => {
@@ -35,9 +44,22 @@ export async function sweep(supabase: SupabaseClient) {
   const stale = new Date(Date.now() - 120_000).toISOString();
   const { data } = await supabase.from("push_outbox").select("id")
     .or(`and(status.in.(pending,retry),next_attempt_at.lte.${nowIso}),and(status.eq.sending,claimed_at.lt.${stale})`)
-    .order("id").limit(50);
+    .order("id").limit(SWEEP_LIMIT);
+  const ids = (data ?? []).map((r: { id: number }) => r.id);
+  let next = 0;
   let n = 0;
-  for (const r of data ?? []) { await dispatchOne(supabase, r.id); n++; }
+  const worker = async () => {
+    while (next < ids.length) {
+      const id = ids[next++];
+      try {
+        await dispatchOne(supabase, id);
+      } catch (e) {
+        console.error("sweep: dispatch threw", id, e);
+      }
+      n++;
+    }
+  };
+  await Promise.all(Array.from({ length: Math.min(SWEEP_CONCURRENCY, ids.length) }, worker));
   return { ok: true, processed: n };
 }
 
@@ -223,6 +245,9 @@ async function processActivity(supabase: SupabaseClient, row: any): Promise<Outc
   if (view.thumb) data.image = view.thumb;
 
   const who = display(first);
+  // Existing kinds keep their quoted previews; Course Desk kinds quote only real quotes (an answer), not event lines.
+  const quoted = view.quote || !String(item.kind).startsWith("course_");
+  const shown = (s: string, n: number) => (quoted ? `“${clip(s, n)}”` : clip(s, n));
   let web: PushPayload["web"];
   if (item.kind === "post_new" && post) {
     web = post.noun === "listing"
@@ -232,9 +257,9 @@ async function processActivity(supabase: SupabaseClient, row: any): Promise<Outc
           body: clip(post.caption, 90),
         };
   } else {
-    web = { title: view.title, body: view.preview ? `“${clip(view.preview, 120)}”` : "" };
+    web = { title: view.title, body: view.preview ? shown(view.preview, 120) : "" };
   }
 
-  const body = view.preview ? `${view.title}: “${view.preview}”` : view.title;
+  const body = view.preview ? `${view.title}: ${quoted ? `“${view.preview}”` : view.preview}` : view.title;
   return await deliver(supabase, row, prefType, { title: "Anaija", body, data, web }, `item:${item.id}`);
 }

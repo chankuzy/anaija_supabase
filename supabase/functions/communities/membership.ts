@@ -1,10 +1,10 @@
 /// <reference path="../_shared/deno-shim.d.ts" />
 import type { Hono } from "hono";
-import { requireAuth, serviceClient, verifyTokenOptional } from "../_shared/auth.ts";
+import { requireAuth, serviceClient, verifyTokenOptional, type SupabaseClient } from "../_shared/auth.ts";
 import { resolveAvatarUrl } from "../_shared/avatar.ts";
 import { json } from "../_shared/response.ts";
 import { HttpError, can, isStaff, loadAccess } from "../_shared/services/communityAccess.ts";
-import { joinCommunity, leaveCommunity, notifyDecision } from "../_shared/services/communityService.ts";
+import { joinCommunity, leaveCommunity, notify, notifyDecision } from "../_shared/services/communityService.ts";
 
 const int = (v: string | undefined) => {
   const n = parseInt(v ?? "", 10);
@@ -12,6 +12,26 @@ const int = (v: string | undefined) => {
 };
 const hex = (bytes: number) =>
   Array.from(crypto.getRandomValues(new Uint8Array(bytes))).map((b) => b.toString(16).padStart(2, "0")).join("");
+
+const INELIGIBLE = "This is open to students of its institution only.";
+
+// Tells a desk's leaders a student asked to join through its link (same inbox kind the join button uses).
+async function tellStaffOfRequest(supabase: SupabaseClient, communityId: number, requesterId: number) {
+  const [{ data: c }, { data: staff }] = await Promise.all([
+    supabase.from("communities").select("name, slug").eq("id", communityId).maybeSingle(),
+    supabase.from("community_members").select("user_id").eq("community_id", communityId)
+      .in("role", ["owner", "admin", "moderator"]).limit(10),
+  ]);
+  if (!c) return;
+  for (const s of staff ?? []) {
+    await notify(supabase, {
+      recipient: s.user_id, actor: requesterId, kind: "community_request",
+      groupKey: `community_request:${communityId}:${s.user_id}`,
+      dedupe: `community_request:${communityId}:${requesterId}:${s.user_id}`,
+      community: communityId, payload: { community: c.name, slug: c.slug },
+    });
+  }
+}
 
 export function registerMembership(app: Hono<any, any, any>) {
   app.post("/join/:id", async (c) => {
@@ -27,6 +47,7 @@ export function registerMembership(app: Hono<any, any, any>) {
       case "requested":
       case "already_requested": return json({ status: r.state, is_member: false, request_status: "pending" }, 202);
       case "invite_only": return json({ status: "invite_only", message: "This community is invite-only." }, 403);
+      case "ineligible": return json({ status: "ineligible", message: INELIGIBLE }, 403);
       case "banned": return json({ status: "banned", message: "You can't join this community." }, 403);
       case "not_found": return json({ message: "Not found." }, 404);
       default: return json({ status: r.state, message: "You can't join this community." }, 403);
@@ -75,9 +96,15 @@ export function registerMembership(app: Hono<any, any, any>) {
       return json({ message: "request_id and approve are required." }, 422);
     }
     // The request must belong to THIS community: moderators of one community can't decide another's.
-    const { data: req } = await supabase.from("community_join_requests").select("community_id")
+    const { data: req } = await supabase.from("community_join_requests").select("community_id, user_id")
       .eq("id", requestId).maybeSingle();
     if (!req || req.community_id !== a.community.id) throw new HttpError(404, "Request not found.");
+
+    // An institutional desk re-checks eligibility at approval time, so a request made before the setting changed can't slip in.
+    if (body.approve) {
+      const { data: ok } = await supabase.rpc("desk_user_eligible", { p_community: a.community.id, p_user: req.user_id });
+      if (ok === false) throw new HttpError(422, "This person isn't eligible for this Course Desk.");
+    }
 
     const { data, error } = await supabase.rpc("community_decide_request", {
       p_request: requestId, p_actor: userId, p_approve: body.approve,
@@ -100,7 +127,7 @@ export function registerMembership(app: Hono<any, any, any>) {
     if (!a) throw new HttpError(404, "Not found.");
     if (!can(a, "invite")) throw new HttpError(403, "You can't manage invitations here.");
     const { data, error } = await supabase.from("community_invites")
-      .select("id, token, label, max_uses, uses, expires_at, revoked_at, created_at")
+      .select("id, token, label, max_uses, uses, views, expires_at, revoked_at, created_at")
       .eq("community_id", a.community.id).order("id", { ascending: false }).limit(50);
     if (error) throw error;
     return json({ data: (data ?? []).map((i: any) => ({ ...i, path: `/join/${i.token}` })) });
@@ -136,7 +163,7 @@ export function registerMembership(app: Hono<any, any, any>) {
     const label = typeof body?.label === "string" ? body.label.trim().slice(0, 60) || null : null;
     const { data, error } = await supabase.from("community_invites")
       .insert({ community_id: a.community.id, token, label, created_by: userId, max_uses: maxUses, expires_at: expiresAt })
-      .select("id, token, label, max_uses, uses, expires_at, created_at").single();
+      .select("id, token, label, max_uses, uses, views, expires_at, created_at").single();
     if (error) throw error;
     return json({ invite: { ...data, path: `/join/${data.token}` } }, 201);
   });
@@ -159,7 +186,8 @@ export function registerMembership(app: Hono<any, any, any>) {
     return json({ ok: true });
   });
 
-  // What the landing page shows before sign-in: name, avatar, member count. Nothing about content.
+  // What the landing page shows before sign-in: identity and member count, nothing about content.
+  // A Course Desk adds its course identity so students know what they are opening before they sign in.
   app.get("/invite-preview/:token", async (c) => {
     const supabase = serviceClient();
     const viewer = await verifyTokenOptional(c.req.raw, supabase);
@@ -167,7 +195,8 @@ export function registerMembership(app: Hono<any, any, any>) {
       .select("community_id, max_uses, uses, expires_at, revoked_at").eq("token", c.req.param("token")).maybeSingle();
     if (!i || i.revoked_at) return json({ state: "invalid" });
     const { data: com } = await supabase.from("communities")
-      .select("id, name, slug, avatar_key, members_count, is_active, status").eq("id", i.community_id).maybeSingle();
+      .select("id, name, slug, avatar_key, members_count, is_active, status, kind, join_policy, course_code, level, department, academic_session, institution_id")
+      .eq("id", i.community_id).maybeSingle();
     if (!com || !com.is_active || com.status !== "active") return json({ state: "invalid" });
 
     let state = "valid";
@@ -180,8 +209,39 @@ export function registerMembership(app: Hono<any, any, any>) {
         .eq("community_id", com.id).eq("user_id", viewer).maybeSingle();
       isMember = !!m;
     }
+
+    let desk: Record<string, unknown> | null = null;
+    let eligible: boolean | null = null; // null = unknown (not signed in)
+    let joinMode: "join" | "request" = "join";
+    if (com.kind === "course_desk") {
+      const [d, inst, el] = await Promise.all([
+        supabase.from("course_desks").select("course_title, semester, lecturer_name, institution_only, verification_status")
+          .eq("community_id", com.id).maybeSingle(),
+        com.institution_id
+          ? supabase.from("institutions").select("name, short_name").eq("id", com.institution_id).maybeSingle()
+          : Promise.resolve({ data: null as any }),
+        viewer ? supabase.rpc("desk_user_eligible", { p_community: com.id, p_user: viewer }) : Promise.resolve({ data: null as any }),
+      ]);
+      if (d.data) {
+        desk = {
+          course_code: com.course_code, course_title: d.data.course_title, semester: d.data.semester,
+          academic_session: com.academic_session, level: com.level, department: com.department,
+          lecturer_name: d.data.lecturer_name, verified: d.data.verification_status === "verified",
+          institution: inst.data ? { name: inst.data.name, short_name: inst.data.short_name } : null,
+          institution_only: !!d.data.institution_only,
+        };
+        if (typeof el.data === "boolean") eligible = el.data;
+      }
+      joinMode = com.join_policy === "request" ? "request" : "join";
+    }
+
+    // Funnel metric: a valid link opened by someone who isn't already in. Never blocks the preview.
+    if (state === "valid" && !isMember) {
+      try { await supabase.rpc("community_invite_view", { p_token: c.req.param("token") }); } catch { /* ignore */ }
+    }
+
     return json({
-      state, is_member: isMember,
+      state, is_member: isMember, kind: com.kind, join_mode: joinMode, eligible, desk,
       community: { name: com.name, slug: com.slug, avatar: resolveAvatarUrl(com.avatar_key), members_count: com.members_count },
     });
   });
@@ -195,6 +255,11 @@ export function registerMembership(app: Hono<any, any, any>) {
     switch (r.result) {
       case "joined":
       case "already_member": return json({ result: r.result, slug: r.slug, community_id: r.community_id });
+      case "requested":
+        if (r.community_id) await tellStaffOfRequest(supabase, r.community_id, userId);
+        return json({ result: "requested", slug: r.slug, community_id: r.community_id }, 202);
+      case "already_requested": return json({ result: "already_requested", slug: r.slug, community_id: r.community_id }, 202);
+      case "ineligible": return json({ result: "ineligible", slug: r.slug, message: INELIGIBLE }, 403);
       case "expired":
       case "exhausted": return json({ result: r.result, slug: r.slug, message: "This invitation is no longer valid." }, 410);
       case "banned": return json({ result: "banned", message: "You can't join this community." }, 403);

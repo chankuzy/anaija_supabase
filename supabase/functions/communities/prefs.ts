@@ -7,7 +7,8 @@ import { HttpError, loadAccess } from "../_shared/services/communityAccess.ts";
 const MODES = ["all", "mentions", "none"];
 
 // A member's own notification preferences for one community. Chat push follows chat_notify
-// (mirrored to the chat participant's mute flag); announce_notify gates announcement alerts.
+// (mirrored to the chat participant's mute flag); announce_notify gates announcement alerts;
+// discussion_notify (Course Desks) opts a student in to new-question alerts.
 export function registerPrefs(app: Hono<any, any, any>) {
   async function ctx(c: any) {
     const supabase = serviceClient();
@@ -20,9 +21,13 @@ export function registerPrefs(app: Hono<any, any, any>) {
 
   app.get("/prefs/:id", async (c) => {
     const { supabase, userId, a } = await ctx(c);
-    const { data } = await supabase.from("community_members").select("chat_notify, announce_notify")
+    const { data } = await supabase.from("community_members").select("chat_notify, announce_notify, discussion_notify")
       .eq("community_id", a.community.id).eq("user_id", userId).maybeSingle();
-    return json({ chat_notify: data?.chat_notify ?? "mentions", announce_notify: data?.announce_notify ?? true });
+    return json({
+      chat_notify: data?.chat_notify ?? "mentions",
+      announce_notify: data?.announce_notify ?? true,
+      discussion_notify: data?.discussion_notify ?? false,
+    });
   });
 
   app.post("/prefs/:id", async (c) => {
@@ -36,6 +41,10 @@ export function registerPrefs(app: Hono<any, any, any>) {
     if (b?.announce_notify !== undefined) {
       if (typeof b.announce_notify !== "boolean") return json({ message: "Invalid announcement setting." }, 422);
       patch.announce_notify = b.announce_notify;
+    }
+    if (b?.discussion_notify !== undefined) {
+      if (typeof b.discussion_notify !== "boolean") return json({ message: "Invalid discussion setting." }, 422);
+      patch.discussion_notify = b.discussion_notify;
     }
     if (!Object.keys(patch).length) return json({ message: "Nothing to update." }, 422);
     const { error } = await supabase.from("community_members").update(patch)

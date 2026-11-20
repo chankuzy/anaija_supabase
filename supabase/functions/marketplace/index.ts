@@ -10,12 +10,14 @@ import {
   markAsReserved,
   markAsSold,
 } from "../_shared/services/listingService.ts";
-import { getMarketplaceFeed } from "../_shared/services/feedService.ts";
+import { getMarketplacePage } from "../_shared/services/marketplaceFeed.ts";
 
 const CDN_BASE = Deno.env.get("CDN_BASE_URL") ?? "";
 
 // Routes (full path as the function sees it):
-//   /marketplace/index?institution_id&category_id&subtype&min_price&max_price&condition&cursor&listing_type&sort
+//   /marketplace/index?campus&institution_id&category_id&subtype&min_price&max_price&condition&cursor&listing_type&sort
+//     sort = relevance | newest | price_asc | price_desc (all page by keyset cursor)
+//     campus=1 limits the list to the viewer's own institution
 //   /marketplace/show|inquire|inquiries|available|reserve|sold/:postId
 // Legacy names (marketplace-show/12 ...) are rewritten to these by the web proxy.
 // app.all() keeps parity with the old functions, which never checked the HTTP method.
@@ -40,8 +42,15 @@ app.all("/index", async (c) => {
   const userId = await requireAuth(c.req.raw, supabase);
   const p = new URL(c.req.url).searchParams;
 
-  const result = await getMarketplaceFeed(supabase, userId, CDN_BASE, {
-    institutionId: p.get("institution_id") ? parseInt(p.get("institution_id")!, 10) : undefined,
+  let institutionId = p.get("institution_id") ? parseInt(p.get("institution_id")!, 10) : undefined;
+  if (p.get("campus") === "1") {
+    const { data: me } = await supabase.from("users").select("institution_id").eq("id", userId).maybeSingle();
+    // No institution on the account: -1 matches nothing, so the campus view is empty instead of silently global.
+    institutionId = me?.institution_id ?? -1;
+  }
+
+  const result = await getMarketplacePage(supabase, userId, CDN_BASE, {
+    institutionId,
     categoryId: p.get("category_id") ? parseInt(p.get("category_id")!, 10) : undefined,
     subtype: p.get("subtype") ?? undefined,
     minPrice: p.get("min_price") ? parseFloat(p.get("min_price")!) : undefined,

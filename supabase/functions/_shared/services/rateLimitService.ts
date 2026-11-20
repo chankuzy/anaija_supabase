@@ -11,6 +11,10 @@ const HOURLY_LIMITS: Record<string, number> = {
   comments: 20,
   follows: 20,
   messages: 60, // legitimately higher-frequency than social actions
+  // Course Desks: a student can sit in many desks, so these are per category across all of them.
+  course_updates: 30,
+  course_discussions: 30,
+  course_reminders: 30,
 };
 const DEFAULT_HOURLY_LIMIT = 20;
 

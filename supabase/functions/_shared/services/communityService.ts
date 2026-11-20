@@ -25,7 +25,10 @@ const decodeCursor = (c: string | null): number => {
 
 // ─── Formatting ───────────────────────────────────────────────────────────
 
-/** One membership query + one pending-request query for the whole page (no per-row lookups). */
+/**
+ * One membership query + one pending-request query for the whole page (no per-row lookups).
+ * Course Desks add one batched course_desks query, and only when the page contains a desk.
+ */
 export async function formatCommunities(supabase: SupabaseClient, rows: any[], viewerId: number | null) {
   const ids = rows.map((r) => r.id);
   const roles = new Map<number, string>();
@@ -39,27 +42,49 @@ export async function formatCommunities(supabase: SupabaseClient, rows: any[], v
     for (const x of m.data ?? []) roles.set(x.community_id, x.role);
     for (const x of r.data ?? []) pending.add(x.community_id);
   }
-  return rows.map((c) => ({
-    id: c.id,
-    name: c.name,
-    slug: c.slug,
-    description: c.description,
-    avatar: resolveAvatarUrl(c.avatar_key),
-    cover: resolveAvatarUrl(c.cover_key),
-    category: c.category,
-    institution_id: c.institution_id,
-    faculty: c.faculty, department: c.department, level: c.level,
-    course_code: c.course_code, academic_session: c.academic_session,
-    members_count: c.members_count ?? 0,
-    posts_count: c.posts_count ?? 0,
-    discoverability: c.discoverability,
-    join_policy: c.join_policy,
-    read_policy: c.read_policy,
-    status: c.status,
-    is_member: roles.has(c.id),
-    my_role: roles.get(c.id) ?? null,
-    request_status: pending.has(c.id) ? "pending" : null,
-  }));
+
+  const deskIds = rows.filter((r) => r.kind === "course_desk").map((r) => r.id as number);
+  const desks = new Map<number, any>();
+  if (deskIds.length) {
+    const { data, error } = await supabase.from("course_desks")
+      .select("community_id, course_title, verification_status, institution_only").in("community_id", deskIds);
+    if (error) throw error;
+    for (const d of data ?? []) desks.set(d.community_id, d);
+  }
+
+  return rows.map((c) => {
+    const isDesk = c.kind === "course_desk";
+    const d = isDesk ? desks.get(c.id) : null;
+    return {
+      id: c.id,
+      kind: c.kind ?? "community",
+      name: c.name,
+      slug: c.slug,
+      description: c.description,
+      avatar: resolveAvatarUrl(c.avatar_key),
+      cover: resolveAvatarUrl(c.cover_key),
+      category: c.category,
+      institution_id: c.institution_id,
+      faculty: c.faculty, department: c.department, level: c.level,
+      course_code: c.course_code, academic_session: c.academic_session,
+      members_count: c.members_count ?? 0,
+      posts_count: c.posts_count ?? 0,
+      discoverability: c.discoverability,
+      join_policy: c.join_policy,
+      read_policy: c.read_policy,
+      status: c.status,
+      is_member: roles.has(c.id),
+      my_role: roles.get(c.id) ?? null,
+      request_status: pending.has(c.id) ? "pending" : null,
+      ...(isDesk
+        ? {
+          course_title: d?.course_title ?? null,
+          verified: d?.verification_status === "verified",
+          institution_only: d?.institution_only ?? false,
+        }
+        : {}),
+    };
+  });
 }
 
 /** Legacy single-row shape (Discover / Search imports). */
@@ -266,6 +291,12 @@ const slugify = (name: string) => {
 const suffix = () => Math.random().toString(36).slice(2, 6);
 
 export async function createCommunity(supabase: SupabaseClient, userId: number, body: unknown): Promise<number> {
+  // Course Desks are created only through communities/desk-create. This endpoint never accepts a kind.
+  const rawKind = body && typeof body === "object" && !Array.isArray(body) ? (body as any).kind : undefined;
+  if (rawKind !== undefined && rawKind !== "community") {
+    throw new HttpError(422, "Validation failed.", { kind: "Course Desks are created from their own form." });
+  }
+
   const { data: user } = await supabase.from("users")
     .select("id, institution_id, profile_completed, username").eq("id", userId).maybeSingle();
   if (!user || !(user.profile_completed || user.username)) throw new HttpError(403, "Finish setting up your profile first.");
@@ -405,12 +436,16 @@ export async function notifyDecision(
 /** Callers must have passed canRead() first. Pinned posts ride on the first page only. */
 export async function getCommunityPosts(
   supabase: SupabaseClient, communityId: number, userId: number | null, cursor: string | null, cdnBase: string,
+  subtype: string | null = null,
 ) {
   const cursorId = decodeCursor(cursor);
   const SEL = "*, user:users!posts_user_id_foreign(id, name, username, avatar_key, avatar), media:post_media(*)";
-  const base = () => supabase.from("posts").select(SEL)
-    .eq("community_id", communityId).eq("community_feed", true).in("type", ["post", "listing"])
-    .eq("is_active", true).is("deleted_at", null).eq("processing_status", "ready");
+  const base = () => {
+    const q = supabase.from("posts").select(SEL)
+      .eq("community_id", communityId).eq("community_feed", true).in("type", ["post", "listing"])
+      .eq("is_active", true).is("deleted_at", null).eq("processing_status", "ready");
+    return subtype ? q.eq("subtype", subtype) : q;
+  };
 
   const [pinnedRes, listRes] = await Promise.all([
     cursor ? Promise.resolve({ data: [] as any[], error: null }) :

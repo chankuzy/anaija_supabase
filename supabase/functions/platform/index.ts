@@ -10,6 +10,7 @@ import { registerAccountAvatar } from "./accounts-avatar.ts";
 import { registerStaff } from "./staff.ts";
 import { registerCommunities } from "./communities.ts";
 import { registerContent } from "./content.ts";
+import { registerDesks } from "./desks.ts";
 
 // One function for every platform-staff operation (Platform Communications admin). Every route is staff-gated server-side.
 //   core: me accounts audit
@@ -17,6 +18,7 @@ import { registerContent } from "./content.ts";
 //   staff: list, grant, change role, revoke
 //   communities: platform-owned communities (list, detail, config, listing)
 //   content: Content Studio (drafts, schedule, publish, archive, stats) + the secret-gated scheduler entry point
+//   desks: Course Desk verification queue, detail (owner, duplicates), verify, suspend/restore
 // Later drops register: campaigns, analytics.
 const app = new Hono().basePath("/platform");
 
@@ -42,5 +44,6 @@ registerAccountAvatar(app);
 registerStaff(app);
 registerCommunities(app);
 registerContent(app);
+registerDesks(app);
 
 Deno.serve(app.fetch);

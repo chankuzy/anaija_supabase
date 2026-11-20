@@ -248,7 +248,7 @@ export async function listTargets(supabase: SupabaseClient, userId: number, item
   const { data: evs } = await supabase.from("activity_events").select("target_id, occurred_at")
     .eq("item_id", itemId).is("retracted_at", null).not("target_id", "is", null)
     .order("occurred_at", { ascending: false }).limit(100);
-  const ids = [...new Set((evs ?? []).map((e: any) => e.target_id as number))].slice(0, TARGETS_MAX);
+  const ids = [...new Set<number>((evs ?? []).map((e: any) => e.target_id as number))].slice(0, TARGETS_MAX);
   if (!ids.length) return { data: [] };
 
   const rows = await Promise.all(ids.map(async (id) => {

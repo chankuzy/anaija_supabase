@@ -5,9 +5,11 @@ import { json, handleCors } from "../_shared/response.ts";
 import {
   createComment,
   deleteComment,
+  editComment,
   listComments,
   listReplies,
   locateComment,
+  resolveQuestion,
   toggleCommentLike,
 } from "../_shared/services/commentService.ts";
 import { postGate } from "../_shared/services/postAccess.ts";
@@ -18,6 +20,8 @@ const CDN_BASE = Deno.env.get("CDN_BASE_URL") ?? "";
 //   /comments/list/:postId        /comments/replies/:commentId
 //   /comments/store/:postId       /comments/like/:commentId
 //   /comments/destroy/:commentId  /comments/locate/:postId?comment_id=
+//   /comments/edit/:commentId     (POST { body })
+//   /comments/resolve/:postId     (POST { resolved: boolean }) Course Desk questions
 // Legacy names (comments-list/...) are rewritten to these by the web proxy.
 // app.all() keeps parity with the old functions, which never checked the HTTP method.
 const app = new Hono().basePath("/comments");
@@ -37,7 +41,7 @@ app.onError((err) => {
 app.notFound(() => json({ message: "Not found." }, 404));
 
 // Visibility gate: comments follow their post's audience.
-for (const route of ["list", "store", "locate"]) {
+for (const route of ["list", "store", "locate", "resolve"]) {
   app.use(`/${route}/:postId`, async (c, next) => {
     const postId = parseInt(c.req.param("postId") ?? "", 10);
     if (postId) {
@@ -48,7 +52,7 @@ for (const route of ["list", "store", "locate"]) {
     await next();
   });
 }
-for (const route of ["replies", "like"]) {
+for (const route of ["replies", "like", "edit"]) {
   app.use(`/${route}/:commentId`, async (c, next) => {
     const commentId = parseInt(c.req.param("commentId") ?? "", 10);
     if (commentId) {
@@ -98,14 +102,51 @@ app.all("/store/:postId", async (c) => {
   const { data: user } = await supabase.from("users").select("name").eq("id", userId).single();
 
   const result = await createComment(
-    supabase, postId, userId, user?.name ?? "Someone", body.body, body.parent_id ?? null, CDN_BASE,
+    supabase, postId, userId, user?.name ?? "Someone", body.body, body.parent_id ?? null, CDN_BASE, body.media,
   );
 
   if ("notFound" in result) return json({ message: "Not found." }, 404);
   if ("storiesNotAllowed" in result) return json({ message: "Stories do not support comments." }, 422);
   if ("disabled" in result) return json({ message: "Comments are disabled on this post." }, 422);
+  if ("deskMembersOnly" in result) return json({ message: "Join this Course Desk to take part in the discussion." }, 403);
+  if ("deskMuted" in result) return json({ message: "You're muted in this Course Desk, so you can't reply right now." }, 403);
   if ("parentNotFound" in result) return json({ message: "Parent comment not found." }, 404);
+  if ("mediaNotAllowed" in result) return json({ message: "Images can only be added to answers on Course Desk questions." }, 422);
+  if ("invalidMedia" in result) return json({ message: "Validation failed.", errors: { media: result.invalidMedia } }, 422);
   return json(result.comment, 201);
+});
+
+app.post("/edit/:commentId", async (c) => {
+  const supabase = serviceClient();
+  const userId = await requireAuth(c.req.raw, supabase);
+  const commentId = parseInt(c.req.param("commentId"), 10);
+  if (!commentId) return json({ message: "Invalid comment id." }, 422);
+
+  const body = await c.req.json().catch(() => ({}));
+  const text = typeof body.body === "string" ? body.body.trim() : "";
+  if (!text || text.length > 1000) return json({ message: "Comment body is required (max 1000 chars)." }, 422);
+
+  const result = await editComment(supabase, commentId, userId, text, CDN_BASE);
+  if ("notFound" in result) return json({ message: "Not found." }, 404);
+  if ("unauthorized" in result) return json({ message: "You can only edit your own replies." }, 403);
+  if ("deskMembersOnly" in result) return json({ message: "Join this Course Desk to take part in the discussion." }, 403);
+  if ("deskMuted" in result) return json({ message: "You're muted in this Course Desk, so you can't edit right now." }, 403);
+  return json(result.comment);
+});
+
+app.post("/resolve/:postId", async (c) => {
+  const supabase = serviceClient();
+  const userId = await requireAuth(c.req.raw, supabase);
+  const postId = parseInt(c.req.param("postId"), 10);
+  if (!postId) return json({ message: "Invalid post id." }, 422);
+
+  const body = await c.req.json().catch(() => ({}));
+  if (typeof body.resolved !== "boolean") return json({ message: "resolved (true or false) is required." }, 422);
+
+  const result = await resolveQuestion(supabase, postId, userId, body.resolved);
+  if (result === "not_found") return json({ message: "Not found." }, 404);
+  if (result === "forbidden") return json({ message: "Only the author or a course team member can do that." }, 403);
+  return json({ resolved: body.resolved });
 });
 
 app.all("/like/:commentId", async (c) => {

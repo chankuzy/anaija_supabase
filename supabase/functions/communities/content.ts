@@ -5,6 +5,7 @@ import { json } from "../_shared/response.ts";
 import { HttpError, can, canRead, isStaff, loadAccess, rank, type Access } from "../_shared/services/communityAccess.ts";
 import { notify } from "../_shared/services/communityService.ts";
 import { createPost } from "../_shared/services/postService.ts";
+import { isMuted, trackDeskFirstAction } from "../_shared/services/deskGuard.ts";
 import { prepareResource, saveResource } from "./library.ts";
 import { broadcastToConversation } from "../_shared/services/realtimeService.ts";
 
@@ -35,6 +36,17 @@ const log = (supabase: SupabaseClient, cid: number, actor: number, action: strin
     community_id: cid, actor_id: actor, action, target_user_id: t.user ?? null, target_kind: t.kind ?? null, target_id: t.id ?? null, note: note?.slice(0, 200) ?? null,
   });
 
+/**
+ * Course Desks only: does this member hold a scoped power (announce | materials | ...)? Answered by desk_user_can in SQL,
+ * the single place that knows owner/admin/lecturer/moderator/designation rules. Ordinary communities always get false.
+ */
+async function deskCan(supabase: SupabaseClient, a: Access, userId: number, perm: string): Promise<boolean> {
+  if (a.community.kind !== "course_desk" || !a.role || a.banned || a.community.status !== "active") return false;
+  const { data, error } = await supabase.rpc("desk_user_can", { p_community: a.community.id, p_user: userId, p_perm: perm });
+  if (error) throw error;
+  return data === true;
+}
+
 /** Keeps at most 3 pinned posts: pinning a 4th drops the oldest pin. */
 async function pinPost(supabase: SupabaseClient, communityId: number, postId: number) {
   const { data: pinned } = await supabase.from("posts").select("id").eq("community_id", communityId)
@@ -46,12 +58,13 @@ async function pinPost(supabase: SupabaseClient, communityId: number, postId: nu
   await supabase.from("posts").update({ community_pinned_at: new Date().toISOString() }).eq("id", postId);
 }
 
+// Ordinary communities only. Course Desks fan out through the desk_jobs queue (enqueued by a trigger on posts).
 async function announceToMembers(supabase: SupabaseClient, a: Access, actorId: number, postId: number, title: string) {
   const { data: members } = await supabase.from("community_members").select("user_id")
     .eq("community_id", a.community.id).eq("announce_notify", true).neq("user_id", actorId).limit(2000);
   const ids = (members ?? []).map((m: any) => m.user_id as number);
   for (let i = 0; i < ids.length; i += 25) {
-    await Promise.all(ids.slice(i, i + 25).map((uid) => notify(supabase, {
+    await Promise.all(ids.slice(i, i + 25).map((uid: number) => notify(supabase, {
       recipient: uid, actor: actorId, kind: "community_announcement",
       groupKey: `community_announcement:${postId}:${uid}`, dedupe: `community_announcement:${postId}:${uid}`,
       community: a.community.id, payload: { community: a.community.name, slug: a.community.slug, post_id: postId, title },
@@ -119,19 +132,46 @@ export function registerContent(app: Hono<any, any, any>) {
     if (body?.type === "story") throw new HttpError(422, "Stories can't be shared to a community.");
     const subtype = typeof body?.subtype === "string" ? body.subtype : null;
 
+    // Course Desk rules. Ordinary communities are unaffected, except that they can't hold questions.
+    const isDesk = a.community.kind === "course_desk";
+    if (subtype === "question" && !isDesk) throw new HttpError(422, "Questions are only available in Course Desks.");
+    if (isDesk && a.role && !a.banned && (await isMuted(supabase, a.community.id, userId))) {
+      throw new HttpError(403, "You're muted in this Course Desk, so you can't post right now.");
+    }
+
+    // Replacing the file behind a library resource: the new file is published as a document post first, then
+    // POST /communities/library-replace points the resource at it.
+    const lb: any = body?.library && typeof body.library === "object" ? body.library : {};
+    const replacing = subtype === "document" && lb.replace === true;
+    const replaceId = replacing ? int(lb.resource_id) : null;
+    if (replacing && !replaceId) throw new HttpError(422, "Validation failed.", { resource_id: "Choose the resource to replace." });
+
     if (subtype === "announcement") {
-      if (!can(a, "announce")) throw new HttpError(403, "Only authorised members can publish announcements.");
+      if (!can(a, "announce") && !(await deskCan(supabase, a, userId, "announce"))) {
+        throw new HttpError(403, "Only authorised members can publish announcements.");
+      }
     } else if (subtype === "article") {
       if (!isStaff(a)) throw new HttpError(403, "Only moderators can publish editorials.");
     } else if (!can(a, "post")) {
       throw new HttpError(403, a.role ? "You can't post in this community." : "Join this community to post.");
     }
 
-    // A document in a community is always a library resource: check the right and the details before anything is created.
+    // A document in a community is always a library resource (or a new version of one): check the right and the details
+    // before anything is created.
     let library: Awaited<ReturnType<typeof prepareResource>> | null = null;
-    if (subtype === "document") {
-      if (!can(a, "library")) throw new HttpError(403, "You can't add documents to this community's library.");
-      const lb: any = body?.library && typeof body.library === "object" ? body.library : {};
+    if (replaceId) {
+      if (!a.role || a.banned) throw new HttpError(403, "Join this community first.");
+      const { data: r, error: rErr } = await supabase.from("library_resources").select("id, uploader_id")
+        .eq("id", replaceId).eq("community_id", a.community.id).eq("is_active", true).maybeSingle();
+      if (rErr) throw rErr;
+      if (!r) throw new HttpError(404, "Resource not found.");
+      if (r.uploader_id !== userId && !isStaff(a) && !(await deskCan(supabase, a, userId, "materials"))) {
+        throw new HttpError(403, "You can't replace this resource.");
+      }
+    } else if (subtype === "document") {
+      if (!can(a, "library") && !(await deskCan(supabase, a, userId, "materials"))) {
+        throw new HttpError(403, "You can't add documents to this community's library.");
+      }
       library = await prepareResource(supabase, a, { ...lb, title: lb.title ?? body?.content?.title ?? body?.caption });
     }
 
@@ -159,7 +199,14 @@ export function registerContent(app: Hono<any, any, any>) {
     });
     if (post.duplicate) return json({ post_id: post.id, type: post.type, duplicate: true, message: "Already published." });
 
-    if (library) {
+    if (replaceId) {
+      // A replacement file is reached through the library, never the feed. Hidden now so an abandoned upload can't leak.
+      const { error: hideErr } = await supabase.from("posts").update({ community_feed: false }).eq("id", post.id);
+      if (hideErr) {
+        await supabase.from("posts").update({ is_active: false, deleted_at: new Date().toISOString() }).eq("id", post.id);
+        throw hideErr;
+      }
+    } else if (library) {
       try {
         await saveResource(supabase, a, userId, post.id, userId, library, (body?.library as any)?.in_feed === false);
       } catch (err) {
@@ -168,9 +215,12 @@ export function registerContent(app: Hono<any, any, any>) {
       }
     }
 
+    if (isDesk) bg(trackDeskFirstAction(supabase, a.community.id, userId));
+
     if (subtype === "announcement") {
       if ((input.content as any)?.priority === "important") await pinPost(supabase, a.community.id, post.id);
-      bg(announceToMembers(supabase, a, userId, post.id, String(post.caption ?? "")));
+      // Desks are notified by the desk_jobs queue (trigger on posts), which survives this request. Only ordinary communities fan out here.
+      if (!isDesk) bg(announceToMembers(supabase, a, userId, post.id, String(post.caption ?? "")));
     }
     return json({ post_id: post.id, type: post.type, status: post.processing_status, message: "Published." }, 202);
   });

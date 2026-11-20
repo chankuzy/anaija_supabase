@@ -24,7 +24,7 @@ export async function getFacePile(supabase: SupabaseClient, communityId: number,
   if (viewerId) {
     const { data: fol } = await supabase.from("follows").select("following_id").eq("follower_id", viewerId).limit(500);
     const ids = (fol ?? []).map((f: any) => f.following_id as number);
-    ids.forEach((i) => following.add(i));
+    ids.forEach((i: number) => following.add(i));
     if (ids.length) {
       // People you follow who are in this community, even if they joined long ago.
       const { data: fm } = await members().in("user_id", ids).limit(30);

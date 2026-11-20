@@ -21,10 +21,36 @@ const short = (s: string, n = 18) => (s.length > n ? `${s.slice(0, n - 1).trimEn
 const nm = (a?: Actor) => (a ? short(a.name?.trim() || a.username || "Someone") : "Someone");
 const people = (n: number) => (n === 1 ? "1 person" : `${n} people`);
 const plural = (n: Noun) => (n === "reel" ? "reels" : n === "listing" ? "listings" : n === "story" ? "stories" : "posts");
-const QUOTED = new Set(["comment", "reply", "mention", "story_reply"]);
+const QUOTED = new Set(["comment", "reply", "mention", "story_reply", "course_answer", "course_reply"]);
 const MOMENT_LABEL: Record<string, string> = {
   hot_seat: "Hot Seat", verdict: "Community Verdict", confession_drop: "Confession Drop", dept_war: "Department War", one_question: "One Question",
 };
+
+// Course Desk schedule wording. Event times are stored as timestamptz and always shown in Nigerian time.
+const LAGOS = "Africa/Lagos";
+const EVENT_LABEL: Record<string, string> = {
+  lecture: "Lecture", extra_class: "Extra class", test: "Test", revision: "Revision", deadline: "Deadline", other: "Event",
+};
+const eventLabel = (k: unknown) => EVENT_LABEL[String(k)] ?? "Event";
+function when(iso: unknown): string {
+  const t = Date.parse(String(iso ?? ""));
+  if (!Number.isFinite(t)) return "";
+  const d = new Date(t);
+  const day = new Intl.DateTimeFormat("en-GB", { timeZone: LAGOS, weekday: "short", day: "numeric", month: "short" }).format(d);
+  const time = new Intl.DateTimeFormat("en-GB", { timeZone: LAGOS, hour: "numeric", minute: "2-digit", hour12: true }).format(d).toUpperCase();
+  return `${day}, ${time}`;
+}
+function lead(minutes: number): string {
+  if (minutes >= 1440) {
+    const d = Math.round(minutes / 1440);
+    return d === 1 ? "1 day" : `${d} days`;
+  }
+  if (minutes >= 60) {
+    const h = Math.round(minutes / 60);
+    return h === 1 ? "1 hour" : `${h} hours`;
+  }
+  return `${minutes} minutes`;
+}
 
 function names(actors: Actor[], count: number): string {
   if (count <= 1) return nm(actors[0]);
@@ -66,6 +92,10 @@ export function renderActivity(item: any, ctx: RenderCtx): Rendered {
     title: first ? nm(first) : "Conversation", username: first?.username,
     user_id: first?.id, avatar: first?.avatar,
   });
+  // Course Desk destinations: a post in the desk, or a tab of the desk page.
+  const deskPostId = Number(p.post_id ?? postId ?? 0) || null;
+  const deskPostDest = (): Record<string, unknown> => (deskPostId ? { kind: "post", post_id: deskPostId } : { kind: "none" });
+  const deskTabDest = (tab: string): Record<string, unknown> => (p.slug ? { kind: "community", slug: String(p.slug), tab } : { kind: "none" });
 
   let title = "";
   let preview: string | null = null;
@@ -208,6 +238,91 @@ export function renderActivity(item: any, ctx: RenderCtx): Rendered {
       }
       break;
     }
+
+    // ── Course Desks ─────────────────────────────────────────────────────────
+    case "course_announcement": {
+      const where = p.community ? String(p.community) : "your Course Desk";
+      title = p.important ? `Important announcement in ${where}` : `New announcement in ${where}`;
+      preview = p.title ? String(p.title) : null;
+      dest = deskPostDest();
+      break;
+    }
+    case "course_question": {
+      const where = p.community ? String(p.community) : "your Course Desk";
+      const n = item.event_count ?? 1;
+      if (n > 1) {
+        title = `${n} new questions in ${where}`;
+        dest = deskTabDest("posts");
+      } else {
+        title = `${who} asked a question in ${where}`;
+        dest = deskPostDest();
+      }
+      preview = p.title ? String(p.title) : null;
+      break;
+    }
+    case "course_answer": {
+      const n = item.event_count ?? 1;
+      title = count === 1 && n > 1 ? `${who} answered your question ${n} times` : `${who} answered your question`;
+      preview = p.preview || null;
+      dest = deskPostId_comment();
+      break;
+    }
+    case "course_reply":
+      title = `${who} replied to your answer`;
+      preview = p.preview || null;
+      dest = deskPostId_comment();
+      break;
+    case "course_material": {
+      const where = p.community ? String(p.community) : "your Course Desk";
+      const n = item.event_count ?? 1;
+      title = n > 1 ? `${n} new materials in ${where}` : `${who} shared new material in ${where}`;
+      preview = p.title ? String(p.title) : null;
+      dest = deskTabDest("materials");
+      break;
+    }
+    case "course_material_update": {
+      const where = p.community ? String(p.community) : "your Course Desk";
+      title = `${who} updated a material in ${where}`;
+      preview = p.title ? `${String(p.title)}${p.version ? ` · version ${Number(p.version)}` : ""}` : null;
+      dest = deskTabDest("materials");
+      break;
+    }
+    case "course_event": {
+      const where = p.community ? String(p.community) : "your Course Desk";
+      const n = item.event_count ?? 1;
+      const label = eventLabel(p.event_kind);
+      title = n > 1 ? `${n} new events in ${where}` : `New ${label.toLowerCase()} in ${where}`;
+      preview = n > 1 ? null : [p.title ? String(p.title) : "", when(p.starts_at)].filter(Boolean).join(" · ") || null;
+      dest = deskTabDest("overview");
+      break;
+    }
+    case "course_event_change": {
+      const where = p.community ? String(p.community) : "your Course Desk";
+      const label = eventLabel(p.event_kind);
+      const name = p.title ? String(p.title) : "";
+      if (p.change === "cancelled") {
+        title = `${label} cancelled in ${where}`;
+        preview = [name, p.reason ? String(p.reason) : ""].filter(Boolean).join(" · ") || null;
+      } else if (p.change === "rescheduled") {
+        title = `${label} moved in ${where}`;
+        const w = when(p.starts_at);
+        preview = [name, w ? `now ${w}` : ""].filter(Boolean).join(" · ") || null;
+      } else {
+        title = `${label} updated in ${where}`;
+        preview = [name, when(p.starts_at)].filter(Boolean).join(" · ") || null;
+      }
+      dest = deskTabDest("overview");
+      break;
+    }
+    case "course_deadline": {
+      const name = p.title ? short(String(p.title), 60) : eventLabel(p.event_kind);
+      const l = lead(Number(p.offset) || 60);
+      title = p.event_kind === "deadline" ? `${name} is due in ${l}` : `${name} starts in ${l}`;
+      preview = [when(p.starts_at), p.venue ? String(p.venue) : ""].filter(Boolean).join(" · ") || null;
+      dest = deskTabDest("overview");
+      break;
+    }
+
     case "system":
       title = p.title || "Anaija"; preview = p.body || null; break;
     default:
@@ -227,4 +342,9 @@ export function renderActivity(item: any, ctx: RenderCtx): Rendered {
     thumb, thumbCount: thumb ? (post?.mediaCount ?? 1) : 0, content,
     key: `${item.kind}${count > 1 ? ".many" : ""}`,
   };
+
+  // An answer or reply on a desk question opens the post at that comment.
+  function deskPostId_comment(): Record<string, unknown> {
+    return deskPostId ? { kind: "comment", post_id: deskPostId, comment_id: item.last_comment_id } : { kind: "none" };
+  }
 }

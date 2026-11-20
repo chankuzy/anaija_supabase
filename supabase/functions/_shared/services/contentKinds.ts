@@ -1,6 +1,6 @@
 // Validation + normalisation for the structured post kinds. Pure: no I/O, no imports (unit-testable under Deno).
 // A request is "structured" only when it carries a `content` object; everything else keeps the legacy path.
-export const STRUCTURED_SUBTYPES = ["poll", "document", "article", "announcement"] as const;
+export const STRUCTURED_SUBTYPES = ["poll", "document", "article", "announcement", "question"] as const;
 export type StructuredSubtype = (typeof STRUCTURED_SUBTYPES)[number];
 
 export const LIMITS = {
@@ -8,6 +8,7 @@ export const LIMITS = {
   docTitle: 120, docDescription: 500, docBytes: 25 * 1024 * 1024, fileName: 200,
   headline: 140, subtitle: 200, block: 5000, blocks: 200, bodyChars: 60000, listItems: 30,
   annTitle: 140, annBody: 3000, annMedia: 5,
+  qaTitle: 140, qaBody: 3000, qaImages: 4, qaImageBytes: 10 * 1024 * 1024,
 } as const;
 
 export const DOCUMENT_MIMES: readonly string[] = [
@@ -164,6 +165,23 @@ function announcement(c: Obj, media: MediaLike[]): Prepared {
   }, pid);
 }
 
+/** A Course Desk question: a title, an optional body and up to 4 images. Replies are ordinary comments. Desk-only is enforced by the caller. */
+function questionKind(c: Obj, media: MediaLike[]): Prepared {
+  const e: Errors = {};
+  const title = str(c.title);
+  const body = str(c.body, true);
+  if (!title) e.title = "Ask your question in a few words.";
+  else if (title.length > LIMITS.qaTitle) e.title = `Keep the question under ${LIMITS.qaTitle} characters.`;
+  if (body.length > LIMITS.qaBody) e.body = `Keep the details under ${LIMITS.qaBody} characters.`;
+  if (media.length > LIMITS.qaImages) e.media = `Attach up to ${LIMITS.qaImages} images.`;
+  else for (const m of media) {
+    if (m.type !== "image" || !m.mime_type || !m.mime_type.startsWith("image/")) { e.media = "Questions take images only."; break; }
+    if (m.size_bytes !== undefined && (!(m.size_bytes > 0) || m.size_bytes > LIMITS.qaImageBytes)) { e.media = "Images can be up to 10 MB."; break; }
+  }
+  if (Object.keys(e).length) return fail(e);
+  return ok("question", title, { kind: "question", title, body });
+}
+
 /** null = not a structured request (legacy path). */
 export function prepareStructured(input: StructuredInput, now = Date.now()): Prepared | null {
   const c = input.content;
@@ -179,5 +197,6 @@ export function prepareStructured(input: StructuredInput, now = Date.now()): Pre
     case "document": return documentKind(c, media);
     case "article": return article(c, media);
     case "announcement": return announcement(c, media);
+    case "question": return questionKind(c, media);
   }
 }

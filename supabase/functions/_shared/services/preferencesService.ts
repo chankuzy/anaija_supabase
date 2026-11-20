@@ -6,6 +6,13 @@ export interface NotificationPreferences {
   comments: boolean;
   follows: boolean;
   messages: boolean;
+  hide_message_preview: boolean;
+  /** Course Desks: announcements, materials, schedule changes. */
+  course_updates: boolean;
+  /** Course Desks: questions, answers, replies. */
+  course_discussions: boolean;
+  /** Course Desks: deadline and class reminders. */
+  course_reminders: boolean;
   quiet_hours_enabled: boolean;
   quiet_hours_start: number | null;
   quiet_hours_end: number | null;
@@ -18,6 +25,10 @@ const DEFAULTS: NotificationPreferences = {
   comments: true,
   follows: true,
   messages: true,
+  hide_message_preview: false,
+  course_updates: true,
+  course_discussions: true,
+  course_reminders: true,
   quiet_hours_enabled: false,
   quiet_hours_start: null,
   quiet_hours_end: null,
@@ -38,13 +49,55 @@ export async function getPreferences(supabase: SupabaseClient, userId: number): 
   return { ...DEFAULTS, ...data };
 }
 
-export async function updatePreferences(
-  supabase: SupabaseClient,
-  userId: number,
-  patch: Partial<NotificationPreferences>,
-) {
+export class PreferenceError extends Error {
+  errors: Record<string, string>;
+  constructor(errors: Record<string, string>) {
+    super("Validation failed.");
+    this.errors = errors;
+  }
+}
+
+const BOOLEAN_KEYS = [
+  "push_enabled", "likes", "comments", "follows", "messages", "hide_message_preview",
+  "course_updates", "course_discussions", "course_reminders", "quiet_hours_enabled",
+] as const;
+
+/**
+ * Only known settings pass, with their types checked. Anything else in the request body is ignored, so a client can never
+ * write another user's row (user_id) or any column that is not a notification setting.
+ */
+export function cleanPatch(raw: unknown): Partial<NotificationPreferences> {
+  const b: Record<string, unknown> = raw && typeof raw === "object" && !Array.isArray(raw) ? (raw as Record<string, unknown>) : {};
+  const out: Record<string, unknown> = {};
+  const errors: Record<string, string> = {};
+
+  for (const k of BOOLEAN_KEYS) {
+    if (b[k] === undefined) continue;
+    if (typeof b[k] === "boolean") out[k] = b[k];
+    else errors[k] = "Must be true or false.";
+  }
+  for (const k of ["quiet_hours_start", "quiet_hours_end"]) {
+    const v = b[k];
+    if (v === undefined) continue;
+    if (v === null) out[k] = null;
+    else if (typeof v === "number" && Number.isInteger(v) && v >= 0 && v <= 23) out[k] = v;
+    else errors[k] = "Must be an hour from 0 to 23.";
+  }
+  const tz = b.timezone_offset_minutes;
+  if (tz !== undefined) {
+    if (typeof tz === "number" && Number.isInteger(tz) && tz >= -840 && tz <= 840) out.timezone_offset_minutes = tz;
+    else errors.timezone_offset_minutes = "Invalid time zone offset.";
+  }
+
+  if (Object.keys(errors).length) throw new PreferenceError(errors);
+  return out as Partial<NotificationPreferences>;
+}
+
+export async function updatePreferences(supabase: SupabaseClient, userId: number, raw: unknown) {
+  const patch = cleanPatch(raw);
+  if (!Object.keys(patch).length) return;
   const { error } = await supabase.from("notification_preferences").upsert(
-    { user_id: userId, ...patch, updated_at: new Date().toISOString() },
+    { ...patch, user_id: userId, updated_at: new Date().toISOString() },
     { onConflict: "user_id" },
   );
   if (error) throw error;
@@ -60,6 +113,9 @@ const TYPE_TO_CATEGORY: Record<string, keyof NotificationPreferences> = {
   comment: "comments",
   follow: "follows",
   message: "messages",
+  course_updates: "course_updates",
+  course_discussions: "course_discussions",
+  course_reminders: "course_reminders",
 };
 
 function isWithinQuietHours(prefs: NotificationPreferences): boolean {

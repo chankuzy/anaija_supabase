@@ -18,7 +18,7 @@ CREATE TABLE public.users (
   bio character varying,
   location character varying,
   links json,
-  provider character varying NOT NULL DEFAULT 'phone'::character varying CHECK (provider::text = ANY (ARRAY['phone'::character varying, 'google'::character varying, 'facebook'::character varying]::text[])),
+  provider character varying NOT NULL DEFAULT 'phone'::character varying CHECK (provider::text = ANY (ARRAY['phone'::text, 'google'::text, 'facebook'::text, 'platform'::text])),
   provider_id character varying,
   is_verified boolean NOT NULL DEFAULT false,
   is_active boolean NOT NULL DEFAULT true,
@@ -40,6 +40,8 @@ CREATE TABLE public.users (
   allow_story_sharing boolean NOT NULL DEFAULT true,
   feed_start_muted boolean NOT NULL DEFAULT false,
   feed_autoplay_video boolean NOT NULL DEFAULT true,
+  account_type text NOT NULL DEFAULT 'person'::text CHECK (account_type = ANY (ARRAY['person'::text, 'official'::text])),
+  department character varying,
   CONSTRAINT users_pkey PRIMARY KEY (id),
   CONSTRAINT 1 FOREIGN KEY (institution_id) REFERENCES public.institutions(id)
 );
@@ -159,11 +161,14 @@ CREATE TABLE public.posts (
   content jsonb,
   community_feed boolean NOT NULL DEFAULT true,
   community_pinned_at timestamp with time zone,
+  resolved_at timestamp with time zone,
+  resolved_by bigint,
   CONSTRAINT posts_pkey PRIMARY KEY (id),
   CONSTRAINT posts_user_id_foreign FOREIGN KEY (user_id) REFERENCES public.users(id),
   CONSTRAINT posts_audio_asset_id_fkey FOREIGN KEY (audio_asset_id) REFERENCES public.audio_assets(id),
   CONSTRAINT posts_community_id_fkey FOREIGN KEY (community_id) REFERENCES public.communities(id),
-  CONSTRAINT posts_institution_id_fkey FOREIGN KEY (institution_id) REFERENCES public.institutions(id)
+  CONSTRAINT posts_institution_id_fkey FOREIGN KEY (institution_id) REFERENCES public.institutions(id),
+  CONSTRAINT posts_resolved_by_fkey FOREIGN KEY (resolved_by) REFERENCES public.users(id)
 );
 CREATE TABLE public.post_likes (
   id bigint NOT NULL DEFAULT nextval('post_likes_id_seq'::regclass),
@@ -185,6 +190,7 @@ CREATE TABLE public.comments (
   created_at timestamp without time zone,
   updated_at timestamp without time zone,
   deleted_at timestamp without time zone,
+  edited_at timestamp with time zone,
   CONSTRAINT comments_pkey PRIMARY KEY (id),
   CONSTRAINT comments_user_id_foreign FOREIGN KEY (user_id) REFERENCES public.users(id),
   CONSTRAINT comments_post_id_foreign FOREIGN KEY (post_id) REFERENCES public.posts(id),
@@ -555,6 +561,9 @@ CREATE TABLE public.communities (
   realtime_key uuid NOT NULL DEFAULT gen_random_uuid(),
   chat_conversation_id bigint,
   moment_settings jsonb NOT NULL DEFAULT '{"verdict": "member", "dept_war": "member", "hot_seat": "member", "one_question": "member", "confession_drop": "member", "dept_war_official": "representative"}'::jsonb,
+  is_platform_owned boolean NOT NULL DEFAULT false,
+  platform_key text,
+  kind text NOT NULL DEFAULT 'community'::text CHECK (kind = ANY (ARRAY['community'::text, 'course_desk'::text])),
   CONSTRAINT communities_pkey PRIMARY KEY (id),
   CONSTRAINT communities_institution_id_fkey FOREIGN KEY (institution_id) REFERENCES public.institutions(id),
   CONSTRAINT communities_creator_id_fkey FOREIGN KEY (creator_id) REFERENCES public.users(id),
@@ -569,9 +578,12 @@ CREATE TABLE public.community_members (
   chat_notify text NOT NULL DEFAULT 'mentions'::text CHECK (chat_notify = ANY (ARRAY['all'::text, 'mentions'::text, 'none'::text])),
   announce_notify boolean NOT NULL DEFAULT true,
   muted_until timestamp with time zone,
+  invite_id bigint,
+  discussion_notify boolean NOT NULL DEFAULT false,
   CONSTRAINT community_members_pkey PRIMARY KEY (community_id, user_id),
   CONSTRAINT community_members_community_id_fkey FOREIGN KEY (community_id) REFERENCES public.communities(id),
-  CONSTRAINT community_members_user_id_fkey FOREIGN KEY (user_id) REFERENCES public.users(id)
+  CONSTRAINT community_members_user_id_fkey FOREIGN KEY (user_id) REFERENCES public.users(id),
+  CONSTRAINT community_members_invite_id_fkey FOREIGN KEY (invite_id) REFERENCES public.community_invites(id)
 );
 CREATE TABLE public.user_highlights (
   id bigint GENERATED ALWAYS AS IDENTITY NOT NULL,
@@ -614,6 +626,9 @@ CREATE TABLE public.notification_preferences (
   timezone_offset_minutes integer NOT NULL DEFAULT 0,
   updated_at timestamp with time zone NOT NULL DEFAULT now(),
   hide_message_preview boolean NOT NULL DEFAULT false,
+  course_updates boolean NOT NULL DEFAULT true,
+  course_discussions boolean NOT NULL DEFAULT true,
+  course_reminders boolean NOT NULL DEFAULT true,
   CONSTRAINT notification_preferences_pkey PRIMARY KEY (user_id),
   CONSTRAINT notification_preferences_user_id_fkey FOREIGN KEY (user_id) REFERENCES public.users(id)
 );
@@ -952,13 +967,14 @@ CREATE TABLE public.community_designations (
   id bigint GENERATED ALWAYS AS IDENTITY NOT NULL,
   community_id bigint NOT NULL,
   user_id bigint NOT NULL,
-  kind text NOT NULL CHECK (kind = ANY (ARRAY['class_rep'::text, 'course_rep'::text, 'dept_exec'::text, 'contributor'::text])),
+  kind text NOT NULL CHECK (kind = ANY (ARRAY['class_rep'::text, 'course_rep'::text, 'dept_exec'::text, 'contributor'::text, 'lecturer'::text, 'course_assistant'::text])),
   scope_label text,
   can_announce boolean NOT NULL DEFAULT false,
   granted_by bigint,
   granted_at timestamp with time zone NOT NULL DEFAULT now(),
   revoked_at timestamp with time zone,
   revoked_by bigint,
+  permissions ARRAY NOT NULL DEFAULT '{}'::text[] CHECK (permissions <@ ARRAY['announce'::text, 'schedule'::text, 'materials'::text, 'coordinate'::text]),
   CONSTRAINT community_designations_pkey PRIMARY KEY (id),
   CONSTRAINT community_designations_community_id_fkey FOREIGN KEY (community_id) REFERENCES public.communities(id),
   CONSTRAINT community_designations_user_id_fkey FOREIGN KEY (user_id) REFERENCES public.users(id),
@@ -990,6 +1006,7 @@ CREATE TABLE public.community_invites (
   expires_at timestamp with time zone,
   revoked_at timestamp with time zone,
   created_at timestamp with time zone NOT NULL DEFAULT now(),
+  views integer NOT NULL DEFAULT 0,
   CONSTRAINT community_invites_pkey PRIMARY KEY (id),
   CONSTRAINT community_invites_community_id_fkey FOREIGN KEY (community_id) REFERENCES public.communities(id),
   CONSTRAINT community_invites_created_by_fkey FOREIGN KEY (created_by) REFERENCES public.users(id)
@@ -1048,12 +1065,17 @@ CREATE TABLE public.library_resources (
   removed_by bigint,
   created_at timestamp with time zone NOT NULL DEFAULT now(),
   search_vector tsvector DEFAULT to_tsvector('simple'::regconfig, ((((((((COALESCE(title, ''::text) || ' '::text) || COALESCE(course_code, ''::text)) || ' '::text) || COALESCE(subject, ''::text)) || ' '::text) || COALESCE(description, ''::text)) || ' '::text) || COALESCE(academic_session, ''::text))),
+  version integer NOT NULL DEFAULT 1,
+  updated_at timestamp with time zone,
+  replaced_at timestamp with time zone,
+  replaced_by bigint,
   CONSTRAINT library_resources_pkey PRIMARY KEY (id),
   CONSTRAINT library_resources_community_id_fkey FOREIGN KEY (community_id) REFERENCES public.communities(id),
   CONSTRAINT library_resources_post_id_fkey FOREIGN KEY (post_id) REFERENCES public.posts(id),
   CONSTRAINT library_resources_uploader_id_fkey FOREIGN KEY (uploader_id) REFERENCES public.users(id),
   CONSTRAINT library_resources_collection_id_fkey FOREIGN KEY (collection_id) REFERENCES public.community_collections(id),
-  CONSTRAINT library_resources_removed_by_fkey FOREIGN KEY (removed_by) REFERENCES public.users(id)
+  CONSTRAINT library_resources_removed_by_fkey FOREIGN KEY (removed_by) REFERENCES public.users(id),
+  CONSTRAINT library_resources_replaced_by_fkey FOREIGN KEY (replaced_by) REFERENCES public.users(id)
 );
 CREATE TABLE public.content_reports (
   id bigint GENERATED ALWAYS AS IDENTITY NOT NULL,
@@ -1229,6 +1251,7 @@ CREATE TABLE public.moment_war_config (
   message text CHECK (message IS NULL OR char_length(message) <= 300),
   winner_community_id bigint,
   results jsonb,
+  duration_minutes integer NOT NULL DEFAULT 1440 CHECK (duration_minutes >= 15 AND duration_minutes <= 10080),
   CONSTRAINT moment_war_config_pkey PRIMARY KEY (moment_id),
   CONSTRAINT moment_war_config_winner_community_id_fkey FOREIGN KEY (winner_community_id) REFERENCES public.communities(id),
   CONSTRAINT moment_war_config_moment_id_type_fkey FOREIGN KEY (moment_id) REFERENCES public.moments(id),
@@ -1366,4 +1389,41 @@ CREATE TABLE public.moment_reports (
   CONSTRAINT moment_reports_entry_id_fkey FOREIGN KEY (entry_id) REFERENCES public.moment_entries(id),
   CONSTRAINT moment_reports_reporter_id_fkey FOREIGN KEY (reporter_id) REFERENCES public.users(id),
   CONSTRAINT moment_reports_handled_by_fkey FOREIGN KEY (handled_by) REFERENCES public.users(id)
+);
+CREATE TABLE public.reserved_usernames (
+  name text NOT NULL CHECK (name = lower(name)),
+  CONSTRAINT reserved_usernames_pkey PRIMARY KEY (name)
+);
+CREATE TABLE public.platform_staff (
+  user_id bigint NOT NULL,
+  role text NOT NULL CHECK (role = ANY (ARRAY['super_admin'::text, 'comms_admin'::text, 'editor'::text, 'moderator'::text, 'analyst'::text])),
+  granted_by bigint,
+  created_at timestamp with time zone NOT NULL DEFAULT now(),
+  revoked_at timestamp with time zone,
+  CONSTRAINT platform_staff_pkey PRIMARY KEY (user_id),
+  CONSTRAINT platform_staff_user_id_fkey FOREIGN KEY (user_id) REFERENCES public.users(id),
+  CONSTRAINT platform_staff_granted_by_fkey FOREIGN KEY (granted_by) REFERENCES public.users(id)
+);
+CREATE TABLE public.platform_accounts (
+  user_id bigint NOT NULL,
+  account_key text NOT NULL UNIQUE CHECK (account_key ~ '^[a-z0-9_]{2,30}$'::text),
+  status text NOT NULL DEFAULT 'provisioned'::text CHECK (status = ANY (ARRAY['provisioned'::text, 'active'::text, 'suspended'::text])),
+  created_at timestamp with time zone NOT NULL DEFAULT now(),
+  activated_at timestamp with time zone,
+  suspended_at timestamp with time zone,
+  CONSTRAINT platform_accounts_pkey PRIMARY KEY (user_id),
+  CONSTRAINT platform_accounts_user_id_fkey FOREIGN KEY (user_id) REFERENCES public.users(id)
+);
+CREATE TABLE public.platform_account_admins (
+  account_user_id bigint NOT NULL,
+  staff_user_id bigint NOT NULL,
+  can_publish boolean NOT NULL DEFAULT true,
+  can_manage boolean NOT NULL DEFAULT false,
+  granted_by bigint,
+  created_at timestamp with time zone NOT NULL DEFAULT now(),
+  revoked_at timestamp with time zone,
+  CONSTRAINT platform_account_admins_pkey PRIMARY KEY (account_user_id, staff_user_id),
+  CONSTRAINT platform_account_admins_account_user_id_fkey FOREIGN KEY (account_user_id) REFERENCES public.platform_accounts(user_id),
+  CONSTRAINT platform_account_admins_staff_user_id_fkey FOREIGN KEY (staff_user_id) REFERENCES public.platform_staff(user_id),
+  CONSTRAINT platform_account_admins_granted_by_fkey FOREIGN KEY (granted_by) REFERENCES public.users(id)
 );

@@ -8,8 +8,11 @@ import { HttpError, can, isStaff, loadAccess, type Access } from "../_shared/ser
 // Library = metadata over a canonical document POST (posts.subtype='document'). The file is uploaded once and the same post
 // is what Feed, Chat shares and the PDF viewer use, so nothing is duplicated and access follows the community.
 // Flow: client publishes via POST /communities/post/:id (subtype document), then POST /communities/library-add/:id.
+// Versions: library-replace points the resource at a new document post; every earlier post stays active and referenced,
+// and library-restore adds a new version that points back at an old post. The RPCs hold the rules.
 const DOC_TYPES = ["past_question", "lecture_note", "slides", "textbook", "assignment", "syllabus", "project", "other"];
 const PAGE = 20;
+const VERSION_PAGE = 50;
 // deno-lint-ignore no-control-regex
 const CTRL = /[\u0000-\u0008\u000B\u000C\u000E-\u001F\u007F]/g;
 const int = (v: unknown) => {
@@ -32,6 +35,25 @@ async function member(c: any) {
   return { supabase, userId, a };
 }
 
+// ── who may manage materials ────────────────────────────────────────────────────
+const isDesk = (a: Access) => a.community.kind === "course_desk";
+
+async function holdsMaterials(supabase: SupabaseClient, a: Access, userId: number): Promise<boolean> {
+  const { data, error } = await supabase.rpc("desk_user_can", { p_community: a.community.id, p_user: userId, p_perm: "materials" });
+  if (error) throw error;
+  return data === true;
+}
+/** The community's own rule, or (Course Desks only) the 'materials' permission granted on a designation. */
+async function canLibrary(supabase: SupabaseClient, a: Access, userId: number): Promise<boolean> {
+  if (can(a, "library")) return true;
+  return isDesk(a) && a.community.status === "active" && (await holdsMaterials(supabase, a, userId));
+}
+/** The uploader, staff, or (Course Desks only) a member holding 'materials'. */
+async function canManageResource(supabase: SupabaseClient, a: Access, userId: number, uploaderId: number): Promise<boolean> {
+  if (uploaderId === userId || isStaff(a)) return true;
+  return isDesk(a) && (await holdsMaterials(supabase, a, userId));
+}
+
 async function hydrate(supabase: SupabaseClient, rows: any[]) {
   if (!rows.length) return [];
   const [u, p] = await Promise.all([
@@ -39,7 +61,7 @@ async function hydrate(supabase: SupabaseClient, rows: any[]) {
     supabase.from("posts").select("id, content, community_feed, is_active, media:post_media(media_type, storage_key, thumbnail_key, size_bytes, mime_type)").in("id", rows.map((r) => r.post_id)),
   ]);
   const users = new Map((u.data ?? []).map((x: any) => [x.id, x]));
-  const posts = new Map((p.data ?? []).map((x: any) => [x.id, x]));
+  const posts = new Map<number, any>((p.data ?? []).map((x: any) => [x.id, x] as [number, any]));
   return rows.filter((r) => posts.get(r.post_id)?.is_active).map((r) => {
     const post: any = posts.get(r.post_id);
     const doc = (post.media ?? []).find((m: any) => m.media_type === "document");
@@ -48,6 +70,7 @@ async function hydrate(supabase: SupabaseClient, rows: any[]) {
       id: r.id, post_id: r.post_id, title: r.title, description: r.description, doc_type: r.doc_type,
       course_code: r.course_code, academic_session: r.academic_session, subject: r.subject,
       collection_id: r.collection_id, created_at: r.created_at, in_feed: post.community_feed !== false,
+      version: r.version ?? 1, updated_at: r.updated_at ?? null, replaced_at: r.replaced_at ?? null,
       uploader: user ? { id: user.id, name: user.name, username: user.username, avatar: resolveAvatarUrl(user.avatar_key ?? user.avatar) } : null,
       file: doc ? {
         url: resolveAvatarUrl(doc.storage_key), thumbnail: doc.thumbnail_key ? resolveAvatarUrl(doc.thumbnail_key) : null,
@@ -118,6 +141,13 @@ export async function saveResource(
   return { data, created };
 }
 
+async function loadResource(supabase: SupabaseClient, communityId: number, rid: number) {
+  const { data, error } = await supabase.from("library_resources").select("*")
+    .eq("id", rid).eq("community_id", communityId).eq("is_active", true).maybeSingle();
+  if (error) throw error;
+  return data as any | null;
+}
+
 export function registerLibrary(app: Hono<any, any, any>) {
   app.get("/library/:id", async (c) => {
     const { supabase, a } = await member(c);
@@ -163,8 +193,7 @@ export function registerLibrary(app: Hono<any, any, any>) {
 
   app.get("/library-show/:id/:rid", async (c) => {
     const { supabase, a } = await member(c);
-    const { data } = await supabase.from("library_resources").select("*")
-      .eq("id", int(c.req.param("rid")) ?? 0).eq("community_id", a.community.id).eq("is_active", true).maybeSingle();
+    const data = await loadResource(supabase, a.community.id, int(c.req.param("rid")) ?? 0);
     const [res] = data ? await hydrate(supabase, [data]) : [];
     if (!res) throw new HttpError(404, "Resource not found.");
     return json({ resource: res });
@@ -172,7 +201,7 @@ export function registerLibrary(app: Hono<any, any, any>) {
 
   app.post("/library-add/:id", async (c) => {
     const { supabase, userId, a } = await member(c);
-    if (!can(a, "library")) throw new HttpError(403, "You can't add to this library.");
+    if (!(await canLibrary(supabase, a, userId))) throw new HttpError(403, "You can't add to this library.");
     const b = await c.req.json().catch(() => ({}));
     const postId = int(b?.post_id);
     if (!postId) return json({ message: "post_id is required." }, 422);
@@ -189,19 +218,108 @@ export function registerLibrary(app: Hono<any, any, any>) {
     const b = await c.req.json().catch(() => ({}));
     const rid = int(b?.resource_id);
     if (!rid) return json({ message: "resource_id is required." }, 422);
-    const { data: r } = await supabase.from("library_resources").select("*").eq("id", rid).eq("community_id", a.community.id).eq("is_active", true).maybeSingle();
+    const r = await loadResource(supabase, a.community.id, rid);
     if (!r) throw new HttpError(404, "Resource not found.");
-    if (r.uploader_id !== userId && !isStaff(a)) throw new HttpError(403, "You can't edit this resource.");
+    if (!(await canManageResource(supabase, a, userId, r.uploader_id))) throw new HttpError(403, "You can't edit this resource.");
     const { f, e } = fields(b, a, true);
     const col = await checkCollection(supabase, a, b?.collection_id);
     if (Object.keys(e).length) throw new HttpError(422, "Validation failed.", e);
     if (col !== undefined) f.collection_id = col;
     if (Object.keys(f).length) {
-      const { error } = await supabase.from("library_resources").update(f).eq("id", rid);
+      const { error } = await supabase.from("library_resources").update({ ...f, updated_at: new Date().toISOString() }).eq("id", rid);
       if (error) throw error;
     }
     const { data } = await supabase.from("library_resources").select("*").eq("id", rid).single();
     return json({ resource: (await hydrate(supabase, [data]))[0] });
+  });
+
+  // Replace the file behind a resource. The new document must already be published (communities/post, subtype document)
+  // by the same user and must not be a library resource itself. Notifies students only when notify is true.
+  app.post("/library-replace/:id", async (c) => {
+    const { supabase, userId, a } = await member(c);
+    const b = await c.req.json().catch(() => ({}));
+    const rid = int(b?.resource_id);
+    const postId = int(b?.post_id);
+    if (!rid || !postId) return json({ message: "resource_id and post_id are required." }, 422);
+    const note = txt(b?.note, 200) || null;
+    const notify = b?.notify === true;
+
+    const { data, error } = await supabase.rpc("library_replace", {
+      p_resource: rid, p_new_post: postId, p_actor: userId, p_note: note, p_notify: notify,
+    });
+    if (error) throw error;
+    const r = data as { result: string; version?: number; previous_post_id?: number };
+    if (r.result === "not_found") throw new HttpError(404, "Resource not found.");
+    if (r.result === "forbidden") throw new HttpError(403, "You can't replace this resource.");
+    if (r.result === "invalid_post") throw new HttpError(422, "Validation failed.", { post_id: "Upload the new file as a document first." });
+
+    const fresh = await loadResource(supabase, a.community.id, rid);
+    const [res] = fresh ? await hydrate(supabase, [fresh]) : [];
+    return json({ resource: res ?? null, version: r.version, notified: notify && isDesk(a) });
+  });
+
+  // Version history, newest first. A version whose file was deleted is listed but not restorable.
+  app.get("/library-versions/:id/:rid", async (c) => {
+    const { supabase, userId, a } = await member(c);
+    const rid = int(c.req.param("rid")) ?? 0;
+    const r = await loadResource(supabase, a.community.id, rid);
+    if (!r) throw new HttpError(404, "Resource not found.");
+
+    const { data: vs, error } = await supabase.from("library_resource_versions").select("*")
+      .eq("resource_id", rid).order("version", { ascending: false }).limit(VERSION_PAGE);
+    if (error) throw error;
+    const rows = vs ?? [];
+    const [u, p, restorable] = await Promise.all([
+      rows.length
+        ? supabase.from("users").select("id, name, username, avatar_key, avatar").in("id", [...new Set(rows.map((v: any) => v.uploader_id as number))])
+        : Promise.resolve({ data: [] as any[] }),
+      rows.length
+        ? supabase.from("posts").select("id, is_active, deleted_at, content, media:post_media(media_type, storage_key, thumbnail_key, size_bytes, mime_type)").in("id", rows.map((v: any) => v.post_id))
+        : Promise.resolve({ data: [] as any[] }),
+      holdsMaterials(supabase, a, userId),
+    ]);
+    const users = new Map((u.data ?? []).map((x: any) => [x.id, x]));
+    const posts = new Map<number, any>((p.data ?? []).map((x: any) => [x.id, x] as [number, any]));
+
+    return json({
+      current_version: r.version ?? 1,
+      can_restore: restorable,
+      data: rows.map((v: any) => {
+        const post: any = posts.get(v.post_id);
+        const doc = (post?.media ?? []).find((m: any) => m.media_type === "document");
+        const user: any = users.get(v.uploader_id);
+        return {
+          version: v.version, post_id: v.post_id, is_current: v.post_id === r.post_id, note: v.note,
+          restored_from: v.restored_from, created_at: v.created_at,
+          available: !!post && post.is_active === true && !post.deleted_at,
+          uploader: user ? { id: user.id, name: user.name, username: user.username, avatar: resolveAvatarUrl(user.avatar_key ?? user.avatar) } : null,
+          file: doc ? {
+            url: resolveAvatarUrl(doc.storage_key), thumbnail: doc.thumbnail_key ? resolveAvatarUrl(doc.thumbnail_key) : null,
+            size: doc.size_bytes, mime: doc.mime_type, name: post.content?.file?.name ?? null,
+          } : null,
+        };
+      }),
+    });
+  });
+
+  // Restoring adds a new version that points at the old file; history is never rewritten.
+  app.post("/library-restore/:id", async (c) => {
+    const { supabase, userId, a } = await member(c);
+    const b = await c.req.json().catch(() => ({}));
+    const rid = int(b?.resource_id);
+    const version = int(b?.version);
+    if (!rid || !version) return json({ message: "resource_id and version are required." }, 422);
+
+    const { data, error } = await supabase.rpc("library_restore", { p_resource: rid, p_version: version, p_actor: userId });
+    if (error) throw error;
+    const r = data as { result: string; version?: number };
+    if (r.result === "not_found") throw new HttpError(404, "That version isn't available.");
+    if (r.result === "forbidden") throw new HttpError(403, "You can't restore versions of this resource.");
+    if (r.result === "already_current") throw new HttpError(409, "That version is already the current one.");
+
+    const fresh = await loadResource(supabase, a.community.id, rid);
+    const [res] = fresh ? await hydrate(supabase, [fresh]) : [];
+    return json({ resource: res ?? null, version: r.version });
   });
 
   app.post("/library-remove/:id", async (c) => {
@@ -211,12 +329,17 @@ export function registerLibrary(app: Hono<any, any, any>) {
     if (!rid) return json({ message: "resource_id is required." }, 422);
     const { data: r } = await supabase.from("library_resources").select("id, post_id, uploader_id").eq("id", rid).eq("community_id", a.community.id).eq("is_active", true).maybeSingle();
     if (!r) throw new HttpError(404, "Resource not found.");
-    if (r.uploader_id !== userId && !isStaff(a)) throw new HttpError(403, "You can't remove this resource.");
+    if (!(await canManageResource(supabase, a, userId, r.uploader_id))) throw new HttpError(403, "You can't remove this resource.");
     await supabase.from("library_resources").update({ is_active: false, removed_by: userId }).eq("id", rid);
-    // A library-only document has nowhere else to live, so it goes with the entry.
-    const { data: p } = await supabase.from("posts").select("community_feed").eq("id", r.post_id).maybeSingle();
-    if (p && p.community_feed === false) {
-      await supabase.from("posts").update({ is_active: false, deleted_at: new Date().toISOString() }).eq("id", r.post_id);
+
+    // A library-only document has nowhere else to live, so it goes with the entry. That includes every earlier version's
+    // file (replace hides them from the feed), but never a version that is also a normal feed post.
+    const { data: vs } = await supabase.from("library_resource_versions").select("post_id").eq("resource_id", rid);
+    const ids = [...new Set<number>([r.post_id, ...(vs ?? []).map((v: any) => v.post_id as number)])];
+    const { data: ps } = await supabase.from("posts").select("id, community_feed").in("id", ids);
+    const gone = (ps ?? []).filter((p: any) => p.community_feed === false).map((p: any) => p.id as number);
+    if (gone.length) {
+      await supabase.from("posts").update({ is_active: false, deleted_at: new Date().toISOString() }).in("id", gone);
     }
     await log(supabase, a.community.id, userId, "remove_resource", rid);
     return json({ ok: true });

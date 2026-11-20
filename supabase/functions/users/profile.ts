@@ -7,8 +7,20 @@ import { isReservedUsername } from "../_shared/services/accountGuard.ts";
 
 const USERNAME_REGEX = /^[a-zA-Z0-9_]+$/;
 // "tagline" is the short quote under the cover photo. Plain text, same shape as bio.
-const ALLOWED_FIELDS = ["name", "username", "bio", "tagline", "location", "links", "institution_id", "faculty", "level", "campus_role"] as const;
+const ALLOWED_FIELDS = ["name", "username", "bio", "tagline", "location", "links", "institution_id", "faculty", "department", "level", "campus_role"] as const;
 const TAGLINE_MAX_LEN = 80;
+
+// "300", "Level 300" and "300L" are all stored as "300L"; postgraduate as "Postgraduate". Anything else is kept as typed.
+function canonLevel(v: unknown): string | null {
+  if (typeof v !== "string") return null;
+  const s = v.trim().toLowerCase().replace(/\s+/g, " ");
+  if (!s) return null;
+  if (/^(pg|post|msc|m\.sc|phd|ph\.d)/.test(s)) return "Postgraduate";
+  const m = s.match(/\d{3}/);
+  return m ? `${m[0]}L` : v.trim().slice(0, 20);
+}
+const short = (v: unknown, max: number): string | null =>
+  typeof v === "string" && v.trim() ? v.trim().replace(/\s+/g, " ").slice(0, max) : null;
 
 function shapeProfile(user: any, institution: any, unread: number) {
   return {
@@ -31,7 +43,9 @@ function shapeProfile(user: any, institution: any, unread: number) {
     institution: institution
       ? { id: institution.id, name: institution.name, short_name: institution.short_name }
       : null,
+    institution_id: user.institution_id ?? null,
     faculty: user.faculty,
+    department: user.department ?? null,
     level: user.level,
     campus_role: user.campus_role,
     unread_notifications: unread,
@@ -134,6 +148,11 @@ export function registerProfile(app: Hono<any, any, any>) {
     for (const field of ALLOWED_FIELDS) {
       if (body[field] !== undefined && body[field] !== null) updates[field] = body[field];
     }
+    if ("level" in updates) updates.level = canonLevel(updates.level);
+    if ("faculty" in updates) updates.faculty = short(updates.faculty, 60);
+    if ("department" in updates) updates.department = short(updates.department, 60);
+
+    if (Object.keys(updates).length === 0) return json({ message: "Nothing to update." }, 422);
 
     const { data: updated, error: updateError } = await supabase
       .from("users").update(updates).eq("id", userId).select().single();
@@ -169,18 +188,23 @@ export function registerProfile(app: Hono<any, any, any>) {
     const { data: taken } = await supabase.from("users").select("id").eq("username", body.username).neq("id", userId).maybeSingle();
     if (taken) return json({ message: "Username is taken." }, 409);
 
+    const patch: Record<string, unknown> = {
+      name: body.name,
+      username: body.username,
+      bio: body.bio ?? null,
+      profile_completed: true,
+    };
+    // Campus fields are written only when the client actually sends them, so completing the profile
+    // can never wipe a campus that was saved earlier (or by the invite flow).
+    if (body.institution_id !== undefined) patch.institution_id = body.institution_id;
+    if (body.faculty !== undefined) patch.faculty = short(body.faculty, 60);
+    if (body.department !== undefined) patch.department = short(body.department, 60);
+    if (body.level !== undefined) patch.level = canonLevel(body.level);
+    if (body.campus_role !== undefined) patch.campus_role = body.campus_role;
+
     const { data: updated, error } = await supabase
       .from("users")
-      .update({
-        name: body.name,
-        username: body.username,
-        bio: body.bio ?? null,
-        institution_id: body.institution_id ?? null,
-        faculty: body.faculty ?? null,
-        level: body.level ?? null,
-        campus_role: body.campus_role ?? "student",
-        profile_completed: true,
-      })
+      .update(patch)
       .eq("id", userId)
       .select("*, institution:institutions(id, name, short_name)")
       .single();
@@ -194,7 +218,7 @@ export function registerProfile(app: Hono<any, any, any>) {
         institution: updated.institution
           ? { id: updated.institution.id, name: updated.institution.name, short_name: updated.institution.short_name }
           : null,
-        faculty: updated.faculty, level: updated.level, campus_role: updated.campus_role,
+        faculty: updated.faculty, department: updated.department ?? null, level: updated.level, campus_role: updated.campus_role,
       },
     });
   });

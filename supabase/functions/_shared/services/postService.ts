@@ -74,6 +74,7 @@ interface CreatePostInput {
   level?: string;
   latitude?: number;
   longitude?: number;
+  location_info?: { label?: string } & Record<string, unknown>;
   media?: MediaInput[];
   slideshow?: { enabled: boolean; interval_ms: number; transition: string };
   audio_asset_id?: number;
@@ -81,7 +82,7 @@ interface CreatePostInput {
   allow_comments?: boolean;
   allow_story_sharing?: boolean;
   client_request_id?: string;
-  /** Structured payload for subtype poll | document | article | announcement. */
+  /** Structured payload for subtype poll | document | article | announcement | question. */
   content?: Record<string, unknown>;
 }
 
@@ -210,13 +211,17 @@ export async function createPost(
 
   if (type === TYPE_LISTING) validateListing(input);
 
-  // Structured kinds (poll / document / article / announcement): validated and normalised in contentKinds.ts.
+  // Structured kinds (poll / document / article / announcement / question): validated and normalised in contentKinds.ts.
   let structured: Extract<Prepared, { ok: true }> | null = null;
   if (input.content !== undefined && input.content !== null) {
     if (type !== TYPE_POST) throw new ValidationError({ content: "Structured content is only supported on posts." });
     const prep = prepareStructured({ subtype: input.subtype, content: input.content, media: input.media }, Date.now());
     if (prep && !prep.ok) throw new ValidationError(prep.errors);
     if (prep && prep.ok) {
+      // Questions exist only inside a Course Desk (the community route additionally checks the desk kind).
+      if (prep.subtype === "question" && !opts.community) {
+        throw new ValidationError({ subtype: "Questions can only be asked in a Course Desk." });
+      }
       if (prep.subtype === "announcement") {
         const pub = opts.community ? opts.community.publisher : await resolvePublisher(supabase, userId, prep.publisherId);
         if (!pub) throw new ValidationError({ publisher: "You are not authorised to publish as this identity." });

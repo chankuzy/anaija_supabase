@@ -13,6 +13,9 @@ const int = (v: string | undefined) => {
   return Number.isFinite(n) && n > 0 ? n : null;
 };
 const EMPTY_FEED = { posts: [], next_cursor: null, has_more: false };
+// Optional feed filter. Unknown values are ignored so the default feed is never affected by a bad query string.
+const FEED_SUBTYPES = ["announcement", "question", "poll", "document", "article"];
+const subtypeOf = (v: string | undefined) => (v && FEED_SUBTYPES.includes(v) ? v : null);
 
 export function registerCore(app: Hono<any, any, any>) {
   app.get("/discover", async (c) => {
@@ -39,7 +42,7 @@ export function registerCore(app: Hono<any, any, any>) {
     const detail = await getCommunityDetail(supabase, c.req.param("ref"), viewer);
     if (!detail) throw new HttpError(404, "Not found.");
     const feed = detail.can.read
-      ? await getCommunityPosts(supabase, detail.id, viewer, c.req.query("cursor") ?? null, CDN_BASE)
+      ? await getCommunityPosts(supabase, detail.id, viewer, c.req.query("cursor") ?? null, CDN_BASE, subtypeOf(c.req.query("subtype")))
       : EMPTY_FEED;
     return json({ community: detail, ...feed });
   });
@@ -50,7 +53,7 @@ export function registerCore(app: Hono<any, any, any>) {
     const a = await loadAccess(supabase, c.req.param("ref"), viewer);
     if (!a) throw new HttpError(404, "Not found.");
     if (!canRead(a)) throw new HttpError(403, "Join this community to see its posts.");
-    return json(await getCommunityPosts(supabase, a.community.id, viewer, c.req.query("cursor") ?? null, CDN_BASE));
+    return json(await getCommunityPosts(supabase, a.community.id, viewer, c.req.query("cursor") ?? null, CDN_BASE, subtypeOf(c.req.query("subtype"))));
   });
 
   app.post("/create", async (c) => {
