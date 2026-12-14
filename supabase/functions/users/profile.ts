@@ -21,6 +21,53 @@ function canonLevel(v: unknown): string | null {
 }
 const short = (v: unknown, max: number): string | null =>
   typeof v === "string" && v.trim() ? v.trim().replace(/\s+/g, " ").slice(0, max) : null;
+const posInt = (v: unknown): number | null => (typeof v === "number" && Number.isInteger(v) && v > 0 ? v : null);
+
+type Academic = { ok: true; fields: Record<string, unknown> } | { ok: false; message: string };
+
+// The academic selection comes from the reference tables (academic_units / academic_programmes), never typed text.
+// Validated against the institution it will be saved under. The database trigger then writes the legacy faculty and
+// department text from the unit, so older clients keep reading consistent values.
+async function academicFields(supabase: any, userId: number, body: any, institutionId: number | undefined): Promise<Academic> {
+  const has = (k: string) => body[k] !== undefined && body[k] !== null;
+  if (!has("academic_unit_id") && !has("academic_programme_id")) return { ok: true, fields: {} };
+
+  let inst = institutionId;
+  let currentUnit: number | null = null;
+  if (inst === undefined || !has("academic_unit_id")) {
+    const { data: me } = await supabase.from("users").select("institution_id, academic_unit_id").eq("id", userId).maybeSingle();
+    if (inst === undefined) inst = me?.institution_id ?? undefined;
+    currentUnit = me?.academic_unit_id ?? null;
+  }
+  if (!inst) return { ok: false, message: "Choose your institution first." };
+
+  const fields: Record<string, unknown> = {};
+  let unitId: number | null = null;
+  if (has("academic_unit_id")) {
+    unitId = posInt(body.academic_unit_id);
+    if (!unitId) return { ok: false, message: "Invalid faculty or department." };
+    const { data: u, error } = await supabase.from("academic_units").select("id, institution_id, kind, is_active").eq("id", unitId).maybeSingle();
+    if (error) throw error;
+    if (!u || u.institution_id !== inst || u.is_active !== true || u.kind === "unit") {
+      return { ok: false, message: "That faculty or department isn't available for this institution." };
+    }
+    fields.academic_unit_id = unitId;
+    fields.academic_programme_id = null; // replaced below when a programme is sent; never left pointing at another department
+  }
+
+  if (has("academic_programme_id")) {
+    const pid = posInt(body.academic_programme_id);
+    if (!pid) return { ok: false, message: "Invalid programme." };
+    const { data: p, error } = await supabase.from("academic_programmes").select("id, institution_id, unit_id, is_active").eq("id", pid).maybeSingle();
+    if (error) throw error;
+    const effUnit = unitId ?? currentUnit;
+    if (!p || p.institution_id !== inst || p.is_active !== true || (p.unit_id !== null && p.unit_id !== effUnit)) {
+      return { ok: false, message: "That programme isn't available for your department." };
+    }
+    fields.academic_programme_id = pid;
+  }
+  return { ok: true, fields };
+}
 
 function shapeProfile(user: any, institution: any, unread: number) {
   return {
@@ -46,6 +93,8 @@ function shapeProfile(user: any, institution: any, unread: number) {
     institution_id: user.institution_id ?? null,
     faculty: user.faculty,
     department: user.department ?? null,
+    academic_unit_id: user.academic_unit_id ?? null,
+    academic_programme_id: user.academic_programme_id ?? null,
     level: user.level,
     campus_role: user.campus_role,
     unread_notifications: unread,
@@ -77,6 +126,15 @@ function imageRoute(column: "avatar_key" | "cover_key", resultKey: "avatar_url" 
     const userId = await requireAuth(c.req.raw, supabase);
     const body = await c.req.json();
 
+    if (column === "cover_key" && body?.remove === true) {
+      const { data: row, error: re } = await supabase.from("users").select("*").eq("id", userId).single();
+      if (re) throw re;
+      const patch: Record<string, unknown> = { cover_key: null };
+      if (row && "cover_url" in row) patch.cover_url = null;
+      const { error: ue } = await supabase.from("users").update(patch).eq("id", userId);
+      if (ue) throw ue;
+      return json({ cover_url: null });
+    }
     if (!body.storage_key || typeof body.storage_key !== "string") {
       return json({ message: "storage_key is required." }, 422);
     }
@@ -152,6 +210,15 @@ export function registerProfile(app: Hono<any, any, any>) {
     if ("faculty" in updates) updates.faculty = short(updates.faculty, 60);
     if ("department" in updates) updates.department = short(updates.department, 60);
 
+    const academic = await academicFields(supabase, userId, body, updates.institution_id !== undefined ? Number(updates.institution_id) : undefined);
+    if (!academic.ok) return json({ message: academic.message }, 422);
+    Object.assign(updates, academic.fields);
+    // A reference unit is the authority: the database writes the legacy text from it.
+    if (academic.fields.academic_unit_id) {
+      delete updates.faculty;
+      delete updates.department;
+    }
+
     if (Object.keys(updates).length === 0) return json({ message: "Nothing to update." }, 422);
 
     const { data: updated, error: updateError } = await supabase
@@ -202,6 +269,14 @@ export function registerProfile(app: Hono<any, any, any>) {
     if (body.level !== undefined) patch.level = canonLevel(body.level);
     if (body.campus_role !== undefined) patch.campus_role = body.campus_role;
 
+    const academic = await academicFields(supabase, userId, body, body.institution_id !== undefined && body.institution_id !== null ? Number(body.institution_id) : undefined);
+    if (!academic.ok) return json({ message: academic.message }, 422);
+    Object.assign(patch, academic.fields);
+    if (academic.fields.academic_unit_id) {
+      delete patch.faculty;
+      delete patch.department;
+    }
+
     const { data: updated, error } = await supabase
       .from("users")
       .update(patch)
@@ -219,6 +294,7 @@ export function registerProfile(app: Hono<any, any, any>) {
           ? { id: updated.institution.id, name: updated.institution.name, short_name: updated.institution.short_name }
           : null,
         faculty: updated.faculty, department: updated.department ?? null, level: updated.level, campus_role: updated.campus_role,
+        academic_unit_id: updated.academic_unit_id ?? null, academic_programme_id: updated.academic_programme_id ?? null,
       },
     });
   });

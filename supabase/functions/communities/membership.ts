@@ -60,7 +60,7 @@ export function registerMembership(app: Hono<any, any, any>) {
     const id = int(c.req.param("id"));
     if (!id) return json({ message: "Invalid id." }, 422);
     const r = await leaveCommunity(supabase, id, userId);
-    if (r.state === "owner") throw new HttpError(422, "Owners can't leave. Transfer ownership first.");
+    if (r.state === "owner") throw new HttpError(422, "Community Leaders can't leave. Transfer leadership first.");
     return json({ is_member: false, status: r.state });
   });
 

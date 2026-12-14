@@ -176,6 +176,8 @@ export function renderActivity(item: any, ctx: RenderCtx): Rendered {
     case "milestone":
       if (p.metric === "followers") {
         title = `You now have ${Number(p.n).toLocaleString()} followers`; dest = { kind: "followers" };
+      } else if (p.question) {
+        title = `Your question just passed ${Number(p.n).toLocaleString()} upvotes`; dest = postDest();
       } else {
         title = `Your ${noun} just passed ${Number(p.n).toLocaleString()} likes`; dest = postDest();
       }
@@ -267,6 +269,11 @@ export function renderActivity(item: any, ctx: RenderCtx): Rendered {
       dest = deskPostId_comment();
       break;
     }
+    case "course_accepted":
+      title = "Your answer was accepted";
+      preview = p.title ? String(p.title) : null;
+      dest = deskPostId_comment();
+      break;
     case "course_reply":
       title = `${who} replied to your answer`;
       preview = p.preview || null;
@@ -320,6 +327,26 @@ export function renderActivity(item: any, ctx: RenderCtx): Rendered {
       title = p.event_kind === "deadline" ? `${name} is due in ${l}` : `${name} starts in ${l}`;
       preview = [when(p.starts_at), p.venue ? String(p.venue) : ""].filter(Boolean).join(" · ") || null;
       dest = deskTabDest("overview");
+      break;
+    }
+
+    // ── Discoveries: the whole sentence is the title, and it states only what was declared ──
+    case "discovery": {
+      if (p.target === "opportunity") {
+        title = `${short(String(p.title ?? "Opportunity"), 80)}. ${String(p.reason ?? "")}`.trim();
+        dest = { kind: "discoveries" };
+      } else {
+        const name = short(String(p.name ?? "Someone"));
+        const list = Array.isArray(p.items) ? p.items.map(String).join(", ") : "";
+        const line: Record<string, string> = {
+          teaches_what_you_learn: `${name} says they can help with ${list}. Someone to learn from.`,
+          offers_what_you_seek: `${name} offers ${list}, which fits what you're looking for.`,
+          shares_skill: `${name} also lists ${list}.`,
+          shares_interest: `${name} also lists an interest in ${list}.`,
+        };
+        title = line[String(p.code)] ?? `${name} is on Discoveries`;
+        dest = profileDest();
+      }
       break;
     }
 

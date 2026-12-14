@@ -12,7 +12,10 @@ const MEDIA_COLS = "id, storage_key, width, height, aspect_ratio, sort_order";
 const MEDIA_EMBED = `media:comment_media(${MEDIA_COLS})`;
 const USER_EMBED = "user:users(id, name, username, avatar_key)";
 
-function formatComment(c: any, cdnBase: string, likedIds: Set<number>) {
+// Course Desk questions only: which comment is accepted, and which authors are course staff.
+type Flags = { acceptedId?: number | null; staffIds?: Set<number> };
+
+function formatComment(c: any, cdnBase: string, likedIds: Set<number>, flags: Flags = {}) {
   const media = ((c.media ?? []) as any[])
     .slice()
     .sort((a, b) => (a.sort_order ?? 0) - (b.sort_order ?? 0))
@@ -29,6 +32,8 @@ function formatComment(c: any, cdnBase: string, likedIds: Set<number>) {
     likes_count: c.likes_count,
     replies_count: c.replies_count ?? 0,
     is_liked: likedIds.has(c.id),
+    is_accepted: flags.acceptedId != null && Number(flags.acceptedId) === Number(c.id),
+    is_staff: flags.staffIds?.has(Number(c.user.id)) ?? false,
     created_at: c.created_at,
     edited_at: c.edited_at ?? null,
     media,
@@ -46,6 +51,28 @@ async function getLikedCommentIds(supabase: SupabaseClient, viewerId: number, co
   const { data } = await supabase.from("comment_likes").select("comment_id")
     .eq("user_id", viewerId).in("comment_id", commentIds);
   return new Set((data ?? []).map((r: any) => r.comment_id));
+}
+
+// ─── Course Desk questions ────────────────────────────────────────────────
+
+async function isDeskQuestion(
+  supabase: SupabaseClient, post: { subtype?: string | null; community_id?: number | null },
+): Promise<boolean> {
+  if (post.subtype !== "question" || !post.community_id) return false;
+  const { data, error } = await supabase.from("communities").select("kind").eq("id", post.community_id).maybeSingle();
+  if (error) throw error;
+  return data?.kind === "course_desk";
+}
+
+// A failed lookup only hides the badge; it never blocks the answers.
+async function getStaffIds(supabase: SupabaseClient, communityId: number, userIds: number[]): Promise<Set<number>> {
+  if (!userIds.length) return new Set();
+  const { data, error } = await supabase.rpc("desk_staff_ids", { p_community: communityId, p_users: [...new Set(userIds)] });
+  if (error) {
+    console.error("desk_staff_ids failed:", error.message);
+    return new Set();
+  }
+  return new Set(((data ?? []) as unknown[]).map(Number));
 }
 
 // ─── Course Desk guard (members only, banned and muted blocked) ───────────
@@ -119,6 +146,7 @@ async function verifyMedia(media: MediaRow[]): Promise<string | null> {
 // ─── List top-level comments ─────────────────────────────────────────────
 // Sorted by likes_count desc, id desc, so the cursor carries both values ("likes:id", base64).
 // An old id-only cursor is still accepted: its likes_count is looked up once.
+// On desk questions the accepted answer leads the first page and is left out of the sorted run.
 
 type Cur = { likes: number; id: number };
 
@@ -140,19 +168,26 @@ async function decodeCursor(supabase: SupabaseClient, postId: number, cursor: st
 const encodeCursor = (c: any) => btoa(`${c.likes_count ?? 0}:${c.id}`);
 
 export async function listComments(supabase: SupabaseClient, postId: number, viewerId: number, cursor: string | null, cdnBase: string) {
-  const { data: post } = await supabase.from("posts").select("allow_comments").eq("id", postId).maybeSingle();
+  const { data: post, error: postErr } = await supabase.from("posts")
+    .select("allow_comments, subtype, community_id, accepted_comment_id").eq("id", postId).maybeSingle();
+  if (postErr) throw postErr;
   if (!post) return { notFound: true as const };
   if (!post.allow_comments) return { disabled: true as const };
 
+  const question = await isDeskQuestion(supabase, post);
+  const acceptedId: number | null = question ? (post.accepted_comment_id ?? null) : null;
   const cur = await decodeCursor(supabase, postId, cursor);
 
-  let q = supabase
+  const base = () => supabase
     .from("comments")
     .select(`*, ${USER_EMBED}, replies:comments!parent_id(count), ${MEDIA_EMBED}`)
     .eq("post_id", postId)
     .is("parent_id", null)
     .is("deleted_at", null)
     .is("replies.deleted_at", null);
+
+  let q = base();
+  if (acceptedId) q = q.neq("id", acceptedId);
   if (cur) q = q.or(`likes_count.lt.${cur.likes},and(likes_count.eq.${cur.likes},id.lt.${cur.id})`);
 
   const { data: comments, error } = await q
@@ -161,13 +196,25 @@ export async function listComments(supabase: SupabaseClient, postId: number, vie
     .limit(PAGE_SIZE + 1);
   if (error) throw error;
 
-  const all = (comments ?? []).map((c: any) => ({ ...c, replies_count: c.replies?.[0]?.count ?? 0 }));
+  const withCount = (c: any) => ({ ...c, replies_count: c.replies?.[0]?.count ?? 0 });
+  const all = (comments ?? []).map(withCount);
   const hasMore = all.length > PAGE_SIZE;
   const rows = all.slice(0, PAGE_SIZE);
-  const likedIds = await getLikedCommentIds(supabase, viewerId, rows.map((c: any) => c.id));
+
+  let list = rows;
+  if (acceptedId && !cur) {
+    const { data: acc, error: accErr } = await base().eq("id", acceptedId).maybeSingle();
+    if (accErr) throw accErr;
+    if (acc) list = [withCount(acc), ...rows];
+  }
+
+  const likedIds = await getLikedCommentIds(supabase, viewerId, list.map((c: any) => c.id));
+  const staffIds = question
+    ? await getStaffIds(supabase, post.community_id, list.map((c: any) => c.user.id))
+    : new Set<number>();
 
   return {
-    data: rows.map((c: any) => formatComment(c, cdnBase, likedIds)),
+    data: list.map((c: any) => formatComment(c, cdnBase, likedIds, { acceptedId, staffIds })),
     next_cursor: hasMore ? encodeCursor(rows[rows.length - 1]) : null,
     has_more: hasMore,
   };
@@ -199,6 +246,10 @@ export async function createComment(
     return gate.fail === "muted" ? { deskMuted: true as const } : { deskMembersOnly: true as const };
   }
   const deskId: number | null = gate.desk ? post.community_id : null;
+  const question = deskId !== null && post.subtype === "question";
+
+  // Desk questions take answers only.
+  if (question && parentId) return { repliesNotAllowed: true as const };
 
   if (parentId) {
     const { data: p } = await supabase.from("comments").select("id, user_id")
@@ -206,11 +257,11 @@ export async function createComment(
     if (!p) return { parentNotFound: true as const };
   }
 
-  // Images: only on replies to a Course Desk question. Verified before anything is written.
+  // Images: only on answers to a Course Desk question. Verified before anything is written.
   const wantsMedia = Array.isArray(mediaInput) ? mediaInput.length > 0 : mediaInput !== undefined && mediaInput !== null;
   let media: MediaRow[] = [];
   if (wantsMedia) {
-    if (!deskId || post.subtype !== "question") return { mediaNotAllowed: true as const };
+    if (!question) return { mediaNotAllowed: true as const };
     const clean = cleanMedia(mediaInput, userId);
     if (!clean.ok) return { invalidMedia: clean.error };
     const bad = await verifyMedia(clean.media);
@@ -247,19 +298,22 @@ export async function createComment(
 
   // Comment / reply / mention notifications are produced by the comments trigger (activity_events).
 
-  return { comment: formatComment({ ...comment, media: savedMedia }, cdnBase, new Set()) };
+  const staffIds = question ? await getStaffIds(supabase, post.community_id, [userId]) : new Set<number>();
+  return { comment: formatComment({ ...comment, media: savedMedia }, cdnBase, new Set(), { staffIds }) };
 }
 
 // ─── Edit (own comments only) ─────────────────────────────────────────────
 
 export async function editComment(supabase: SupabaseClient, commentId: number, userId: number, body: string, cdnBase: string) {
   const { data: cm, error } = await supabase.from("comments")
-    .select("id, user_id, post_id, body, deleted_at").eq("id", commentId).maybeSingle();
+    .select("id, user_id, post_id, parent_id, body, deleted_at").eq("id", commentId).maybeSingle();
   if (error) throw error;
   if (!cm || cm.deleted_at) return { notFound: true as const };
   if (cm.user_id !== userId) return { unauthorized: true as const };
 
-  const { data: post } = await supabase.from("posts").select("community_id, is_active").eq("id", cm.post_id).maybeSingle();
+  const { data: post, error: pErr } = await supabase.from("posts")
+    .select("community_id, is_active, subtype, accepted_comment_id").eq("id", cm.post_id).maybeSingle();
+  if (pErr) throw pErr;
   if (!post || post.is_active !== true) return { notFound: true as const };
 
   const gate = await deskGate(supabase, post.community_id, userId);
@@ -267,6 +321,9 @@ export async function editComment(supabase: SupabaseClient, commentId: number, u
     if (gate.fail === "notFound") return { notFound: true as const };
     return gate.fail === "muted" ? { deskMuted: true as const } : { deskMembersOnly: true as const };
   }
+  const question = gate.desk && post.subtype === "question";
+  // Replies left over from before answers-only are read-only.
+  if (question && cm.parent_id) return { readOnly: true as const };
 
   if (cm.body !== body) {
     const { error: uErr } = await supabase.from("comments")
@@ -280,7 +337,10 @@ export async function editComment(supabase: SupabaseClient, commentId: number, u
     .eq("id", commentId).single();
   if (fErr) throw fErr;
   const liked = await getLikedCommentIds(supabase, userId, [commentId]);
-  return { comment: formatComment({ ...fresh, replies_count: fresh.replies?.[0]?.count ?? 0 }, cdnBase, liked) };
+  const flags: Flags = question
+    ? { acceptedId: post.accepted_comment_id, staffIds: await getStaffIds(supabase, post.community_id, [userId]) }
+    : {};
+  return { comment: formatComment({ ...fresh, replies_count: fresh.replies?.[0]?.count ?? 0 }, cdnBase, liked, flags) };
 }
 
 // ─── Resolve / reopen a Course Desk question (author or 'coordinate') ─────
@@ -289,6 +349,14 @@ export async function resolveQuestion(supabase: SupabaseClient, postId: number, 
   const { data, error } = await supabase.rpc("desk_question_resolve", { p_post: postId, p_actor: userId, p_resolved: resolved });
   if (error) throw error;
   return String(data) as "ok" | "not_found" | "forbidden";
+}
+
+// ─── Accept an answer (author or 'coordinate'); null clears it ────────────
+
+export async function acceptAnswer(supabase: SupabaseClient, postId: number, userId: number, commentId: number | null) {
+  const { data, error } = await supabase.rpc("desk_answer_accept", { p_post: postId, p_actor: userId, p_comment: commentId });
+  if (error) throw error;
+  return String(data) as "ok" | "not_found" | "forbidden" | "bad_comment";
 }
 
 // ─── Replies ──────────────────────────────────────────────────────────────
@@ -371,7 +439,8 @@ export async function toggleCommentLike(supabase: SupabaseClient, userId: number
 
 // ─── Locate ───────────────────────────────────────────────────────────────
 // Given any comment id (top-level or a reply), resolves which top-level comment should be scrolled-to/highlighted
-// (a reply resolves to its parent), and its 0-indexed rank in the sheet's sort order (likes_count desc, id desc).
+// (a reply resolves to its parent), and its 0-indexed rank in the sheet's sort order
+// (accepted answer first, then likes_count desc, id desc).
 export async function locateComment(supabase: SupabaseClient, postId: number, commentId: number) {
   const { data: target, error } = await supabase
     .from("comments").select("id, parent_id, likes_count, deleted_at").eq("id", commentId).maybeSingle();
@@ -387,14 +456,22 @@ export async function locateComment(supabase: SupabaseClient, postId: number, co
     topLevel = parent;
   }
 
-  const { count, error: cErr } = await supabase
+  const { data: post, error: postErr } = await supabase
+    .from("posts").select("subtype, community_id, accepted_comment_id").eq("id", postId).maybeSingle();
+  if (postErr) throw postErr;
+  const acceptedId: number | null = post && (await isDeskQuestion(supabase, post)) ? (post.accepted_comment_id ?? null) : null;
+  if (acceptedId === topLevel.id) return { top_level_id: topLevel.id, position: 0, is_reply: !!target.parent_id };
+
+  let q = supabase
     .from("comments")
     .select("*", { count: "exact", head: true })
     .eq("post_id", postId)
     .is("parent_id", null)
     .is("deleted_at", null)
     .or(`likes_count.gt.${topLevel.likes_count},and(likes_count.eq.${topLevel.likes_count},id.gt.${topLevel.id})`);
+  if (acceptedId) q = q.neq("id", acceptedId);
+  const { count, error: cErr } = await q;
   if (cErr) throw cErr;
 
-  return { top_level_id: topLevel.id, position: count ?? 0, is_reply: !!target.parent_id };
+  return { top_level_id: topLevel.id, position: (count ?? 0) + (acceptedId ? 1 : 0), is_reply: !!target.parent_id };
 }

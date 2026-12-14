@@ -1,6 +1,6 @@
 /// <reference path="../_shared/deno-shim.d.ts" />
 import type { Context, Hono } from "hono";
-import { requireAuth, serviceClient, type SupabaseClient } from "../_shared/auth.ts";
+import { requireAdminAuth, requireAuth, serviceClient, type SupabaseClient } from "../_shared/auth.ts";
 import { resolveAvatarUrl } from "../_shared/avatar.ts";
 import { json } from "../_shared/response.ts";
 import { HttpError } from "../_shared/services/communityAccess.ts";
@@ -11,10 +11,22 @@ const int = (v: unknown) => {
   return Number.isFinite(n) && n > 0 ? n : null;
 };
 
+let adminSessionCache: { v: boolean; at: number } | null = null;
+async function adminSessionRequired(supabase: SupabaseClient): Promise<boolean> {
+  if (adminSessionCache && Date.now() - adminSessionCache.at < 30_000) return adminSessionCache.v;
+  const { data, error } = await supabase.from("platform_admin_settings").select("value").eq("key", "require_admin_session").maybeSingle();
+  if (error) throw error;
+  const v = data?.value === true;
+  adminSessionCache = { v, at: Date.now() };
+  return v;
+}
+
 /** Authenticates, then requires active platform staff (and the capability, if given). Anyone else gets a plain 404. */
 export async function staffCtx(c: Context, cap?: Cap): Promise<{ supabase: SupabaseClient; userId: number; role: StaffRole }> {
   const supabase = serviceClient();
-  const userId = await requireAuth(c.req.raw, supabase);
+  const userId = (await adminSessionRequired(supabase))
+    ? await requireAdminAuth(c.req.raw, supabase)
+    : await requireAuth(c.req.raw, supabase);
   const role = await loadStaffRole(supabase, userId);
   if (!role || (cap && !hasCap(role, cap))) throw new HttpError(404, "Not found.");
   return { supabase, userId, role };

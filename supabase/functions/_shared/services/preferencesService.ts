@@ -13,6 +13,10 @@ export interface NotificationPreferences {
   course_discussions: boolean;
   /** Course Desks: deadline and class reminders. */
   course_reminders: boolean;
+  /** Communities: join requests, announcements, live sessions, moments. */
+  community_updates: boolean;
+  /** Discoveries suggestions. */
+  discoveries: boolean;
   quiet_hours_enabled: boolean;
   quiet_hours_start: number | null;
   quiet_hours_end: number | null;
@@ -29,6 +33,8 @@ const DEFAULTS: NotificationPreferences = {
   course_updates: true,
   course_discussions: true,
   course_reminders: true,
+  community_updates: true,
+  discoveries: true,
   quiet_hours_enabled: false,
   quiet_hours_start: null,
   quiet_hours_end: null,
@@ -59,7 +65,8 @@ export class PreferenceError extends Error {
 
 const BOOLEAN_KEYS = [
   "push_enabled", "likes", "comments", "follows", "messages", "hide_message_preview",
-  "course_updates", "course_discussions", "course_reminders", "quiet_hours_enabled",
+  "course_updates", "course_discussions", "course_reminders", "community_updates", "discoveries",
+  "quiet_hours_enabled",
 ] as const;
 
 /**
@@ -116,6 +123,8 @@ const TYPE_TO_CATEGORY: Record<string, keyof NotificationPreferences> = {
   course_updates: "course_updates",
   course_discussions: "course_discussions",
   course_reminders: "course_reminders",
+  community_updates: "community_updates",
+  discoveries: "discoveries",
 };
 
 function isWithinQuietHours(prefs: NotificationPreferences): boolean {
@@ -134,22 +143,42 @@ function isWithinQuietHours(prefs: NotificationPreferences): boolean {
     : localHour >= start || localHour < end;
 }
 
-// The single gate notifications-dispatch calls before sending any push.
-// false = "don't push" — category muted, push disabled globally, or it's
-// currently quiet hours for this user. The notifications row itself is
-// never touched by this check, so it still shows up in-app regardless.
+// The next moment the user's local clock reads quiet_hours_end. Call only while inside quiet hours.
+function quietHoursEndsAt(prefs: NotificationPreferences): string {
+  const offset = prefs.timezone_offset_minutes * 60_000;
+  const local = new Date(Date.now() + offset);
+  let end = Date.UTC(local.getUTCFullYear(), local.getUTCMonth(), local.getUTCDate(), prefs.quiet_hours_end ?? 0);
+  if (end <= local.getTime()) end += 86_400_000;
+  return new Date(end - offset).toISOString();
+}
+
+export type PushBlock = { reason: "preferences" } | { reason: "quiet_hours"; until: string };
+
+// Why a push may not go out now. "preferences" is final; "quiet_hours" is a hold until `until`.
+// The master switch (push_enabled) can never be bypassed.
+export async function pushBlock(
+  supabase: SupabaseClient,
+  userId: number,
+  notificationType: string,
+  opts: { ignoreCategory?: boolean; ignoreQuietHours?: boolean } = {},
+): Promise<PushBlock | null> {
+  const prefs = await getPreferences(supabase, userId);
+  if (!prefs.push_enabled) return { reason: "preferences" };
+
+  const category = TYPE_TO_CATEGORY[notificationType];
+  if (!opts.ignoreCategory && category && prefs[category] === false) return { reason: "preferences" };
+
+  if (!opts.ignoreQuietHours && isWithinQuietHours(prefs)) {
+    return { reason: "quiet_hours", until: quietHoursEndsAt(prefs) };
+  }
+  return null;
+}
+
+// false = "don't push now". The notifications row itself is never touched, so it still shows up in-app.
 export async function shouldPush(
   supabase: SupabaseClient,
   userId: number,
   notificationType: string,
 ): Promise<boolean> {
-  const prefs = await getPreferences(supabase, userId);
-  if (!prefs.push_enabled) return false;
-
-  const category = TYPE_TO_CATEGORY[notificationType];
-  if (category && prefs[category] === false) return false;
-
-  if (isWithinQuietHours(prefs)) return false;
-
-  return true;
+  return (await pushBlock(supabase, userId, notificationType)) === null;
 }

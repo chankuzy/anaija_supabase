@@ -5,6 +5,7 @@ import { resolveAvatarUrl } from "../_shared/avatar.ts";
 import { json } from "../_shared/response.ts";
 import { HttpError, canManage, canRead, isStaff, loadAccess, viewerCan, type Access } from "../_shared/services/communityAccess.ts";
 import { formatCommunities, getCommunityDetail, updateCommunity } from "../_shared/services/communityService.ts";
+import { academicUnit, linkUnit } from "../_shared/services/academicUnits.ts";
 
 // Course Desks: a specialization of communities (communities.kind = 'course_desk' + a 1:1 course_desks row).
 // Everything else (members, chat, invites, library, reports, bans) is the existing community machinery.
@@ -249,6 +250,8 @@ export function registerDesks(app: Hono<any, any, any>) {
     const semester = b.semester ? String(b.semester) : null;
     if (semester && !SEMESTERS.includes(semester)) e.semester = "Invalid semester.";
     if (b.institution_id != null && inst !== Number(b.institution_id)) e.institution_id = "You can only link your own campus.";
+    const unit = await academicUnit(supabase, inst, b.academic_unit_id);
+    if (unit.error) e.academic_unit_id = unit.error;
     if (Object.keys(e).length) throw new HttpError(422, "Validation failed.", e);
 
     const session = text(b.academic_session, 20) || null;
@@ -261,7 +264,7 @@ export function registerDesks(app: Hono<any, any, any>) {
       name: `${code} · ${title}`.slice(0, 60),
       description: text(b.description, 500, true) || null,
       category: "class", kind: "course_desk", institution_id: inst,
-      faculty: text(b.faculty, 60) || null, department: text(b.department, 60) || null,
+      faculty: unit.id ? null : text(b.faculty, 60) || null, department: unit.id ? null : text(b.department, 60) || null,
       level: text(b.level, 20) || null, course_code: code, academic_session: session,
       join_policy: mode === "restricted" ? "request" : "open",
       desk: { course_title: title, semester, institution_only: mode === "institutional", lecturer_name: text(b.lecturer_name, 80) || null },
@@ -277,6 +280,7 @@ export function registerDesks(app: Hono<any, any, any>) {
       if ((error as { code?: string }).code !== "23505") throw error;
     }
     if (!id) throw new HttpError(409, "Couldn't find a free link for that course. Try again.");
+    await linkUnit(supabase, id, unit.id);
 
     const desk = await loadDesk(supabase, id);
     const detail = await getCommunityDetail(supabase, id, userId);
@@ -288,7 +292,7 @@ export function registerDesks(app: Hono<any, any, any>) {
     const supabase = serviceClient();
     const userId = await requireAuth(c.req.raw, supabase);
     const { a } = await deskAccess(c, userId);
-    if (!canManage(a)) throw new HttpError(403, "Only the owner can change this Course Desk.");
+    if (!canManage(a)) throw new HttpError(403, "Only the Community Leader can change this Course Desk.");
     const b: any = await c.req.json().catch(() => ({}));
     const desk = await loadDesk(supabase, a.community.id);
     if (!desk) throw new HttpError(404, "Not found.");
@@ -323,7 +327,7 @@ export function registerDesks(app: Hono<any, any, any>) {
         else shared.course_code = code;
       }
     }
-    for (const k of ["description", "faculty", "department", "level", "academic_session", "rules", "links", "permissions", "discoverability", "read_policy", "cover_key", "avatar_key"]) {
+    for (const k of ["description", "faculty", "department", "academic_unit_id", "level", "academic_session", "rules", "links", "permissions", "discoverability", "read_policy", "cover_key", "avatar_key"]) {
       if (b[k] !== undefined) shared[k] = b[k];
     }
     if (Object.keys(e).length) throw new HttpError(422, "Validation failed.", e);
@@ -356,7 +360,7 @@ export function registerDesks(app: Hono<any, any, any>) {
     });
     if (error) throw error;
     const r = String(data);
-    if (r === "forbidden") throw new HttpError(403, "Only the owner can request verification.");
+    if (r === "forbidden") throw new HttpError(403, "Only the Community Leader can request verification.");
     if (r === "not_a_desk") throw new HttpError(404, "Not found.");
     if (r.startsWith("already_")) throw new HttpError(409, r === "already_verified" ? "This Course Desk is already verified." : "A verification request is already pending.");
     return json({ verification_status: r });
@@ -367,7 +371,7 @@ export function registerDesks(app: Hono<any, any, any>) {
     const supabase = serviceClient();
     const userId = await requireAuth(c.req.raw, supabase);
     const { a } = await deskAccess(c, userId);
-    if (!canGrant(a)) throw new HttpError(403, "Only the owner, an admin or the lecturer can manage assistants.");
+    if (!canGrant(a)) throw new HttpError(403, "Only the Community Leader, an admin or the lecturer can manage assistants.");
     const b: any = await c.req.json().catch(() => ({}));
     const uid = int(b.user_id);
     if (!uid || typeof b.assistant !== "boolean") return json({ message: "user_id and assistant are required." }, 422);
@@ -405,7 +409,7 @@ export function registerDesks(app: Hono<any, any, any>) {
     const supabase = serviceClient();
     const userId = await requireAuth(c.req.raw, supabase);
     const { a } = await deskAccess(c, userId);
-    if (!canGrant(a)) throw new HttpError(403, "Only the owner, an admin or the lecturer can change permissions.");
+    if (!canGrant(a)) throw new HttpError(403, "Only the Community Leader, an admin or the lecturer can change permissions.");
     const b: any = await c.req.json().catch(() => ({}));
     const did = int(b.designation_id);
     const perms = parsePerms(b.permissions);
@@ -428,7 +432,7 @@ export function registerDesks(app: Hono<any, any, any>) {
     const supabase = serviceClient();
     const userId = await requireAuth(c.req.raw, supabase);
     const { a } = await deskAccess(c, userId);
-    if (!canGrant(a)) throw new HttpError(403, "Only the owner, an admin or the lecturer can see this.");
+    if (!canGrant(a)) throw new HttpError(403, "Only the Community Leader, an admin or the lecturer can see this.");
     const { data, error } = await supabase.from("community_designations")
       .select("id, user_id, kind, scope_label, permissions")
       .eq("community_id", a.community.id).is("revoked_at", null).order("id").limit(100);
@@ -706,7 +710,7 @@ export function registerDesks(app: Hono<any, any, any>) {
     const supabase = serviceClient();
     const userId = await requireAuth(c.req.raw, supabase);
     const { a } = await deskAccess(c, userId);
-    if (!canGrant(a)) throw new HttpError(403, "Only the owner and the lecturer can see course insights.");
+    if (!canGrant(a)) throw new HttpError(403, "Only the Community Leader and the lecturer can see course insights.");
     const days = int(c.req.query("days")) ?? 7;
     const { data, error } = await supabase.rpc("desk_insights", { p_community: a.community.id, p_days: Math.min(days, 90) });
     if (error) throw error;
@@ -719,7 +723,7 @@ export function registerDesks(app: Hono<any, any, any>) {
     const supabase = serviceClient();
     const userId = await requireAuth(c.req.raw, supabase);
     const { a } = await deskAccess(c, userId);
-    if (!isStaff(a) && !canGrant(a)) throw new HttpError(403, "Only the owner and assistants can see this.");
+    if (!isStaff(a) && !canGrant(a)) throw new HttpError(403, "Only the Community Leader and assistants can see this.");
     const id = a.community.id;
     const ev = (kind: string) => supabase.from("community_events").select("id", { count: "exact", head: true }).eq("community_id", id).eq("kind", kind);
     const week = new Date(Date.now() - 7 * 86_400_000).toISOString();

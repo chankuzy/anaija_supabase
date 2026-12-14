@@ -263,28 +263,57 @@ async function suggestPeople(supabase: SupabaseClient, userId: number, me: any):
 }
 
 export function registerOnboarding(app: Hono<any, any, any>) {
-  // Faculty and department names for an institution. A curated structure (institution_units) wins and the client
-  // treats it as a closed list; otherwise we fall back to names seen on its listed communities and the client
-  // keeps free text. No counts either way.
+  // The academic structure for an institution. The source of truth is academic_units (faculty > department),
+  // academic_programmes and academic_levels: when an institution has active units the client treats the lists as closed
+  // and sends IDs back. `faculties` / `departments` (names) are kept so older clients keep working. An institution
+  // with no reference data falls back to names seen on its listed communities and the client keeps free text.
   app.get("/onboarding-options", async (c) => {
     const supabase = serviceClient();
     await requireAuth(c.req.raw, supabase);
     const inst = int(c.req.query("institution_id"));
     if (!inst) return json({ message: "institution_id is required." }, 422);
 
-    const { data: units, error: unitsErr } = await supabase.from("institution_units")
-      .select("faculty, department, sort_order")
-      .eq("institution_id", inst).eq("is_active", true)
-      .order("sort_order", { ascending: true }).order("department", { ascending: true }).limit(500);
-    if (unitsErr) throw unitsErr;
+    const [units, progs, lvls] = await Promise.all([
+      supabase.from("academic_units").select("id, parent_id, kind, name, sort_order")
+        .eq("institution_id", inst).eq("is_active", true).in("kind", ["faculty", "department"])
+        .order("sort_order", { ascending: true }).order("name", { ascending: true }).limit(500),
+      supabase.from("academic_programmes").select("id, unit_id, tier, award, name")
+        .eq("institution_id", inst).eq("is_active", true).not("unit_id", "is", null)
+        .order("name", { ascending: true }).limit(500),
+      supabase.from("academic_levels").select("code, label, tier, sort_order")
+        .eq("institution_id", inst).eq("is_active", true)
+        .order("sort_order", { ascending: true }).limit(50),
+    ]);
+    if (units.error) throw units.error;
+    if (progs.error) throw progs.error;
+    if (lvls.error) throw lvls.error;
 
-    if (units && units.length > 0) {
-      const faculties: string[] = [];
-      for (const u of units) if (!faculties.includes(u.faculty)) faculties.push(u.faculty);
+    const unitRows = (units.data ?? []) as any[];
+    const deptRows = unitRows.filter((u) => u.kind === "department");
+    const tree = unitRows
+      .filter((u) => u.kind === "faculty")
+      .map((f) => ({
+        id: f.id as number,
+        name: f.name as string,
+        departments: deptRows
+          .filter((d) => d.parent_id === f.id)
+          .map((d) => ({
+            id: d.id as number,
+            name: d.name as string,
+            programmes: ((progs.data ?? []) as any[])
+              .filter((p) => p.unit_id === d.id)
+              .map((p) => ({ id: p.id as number, name: p.name as string, award: p.award as string, tier: p.tier as string })),
+          })),
+      }))
+      .filter((f) => f.departments.length > 0); // a faculty with nothing under it would be a dead end in a closed list
+
+    if (tree.length > 0) {
       return json({
         curated: true,
-        faculties,
-        departments: units.map((u: any) => ({ name: u.department, faculty: u.faculty })),
+        faculties: tree.map((f) => f.name),
+        departments: tree.flatMap((f) => f.departments.map((d) => ({ name: d.name, faculty: f.name }))),
+        tree,
+        levels: ((lvls.data ?? []) as any[]).map((l) => ({ code: l.code as string, label: l.label as string, tier: l.tier as string })),
       });
     }
 
@@ -312,7 +341,7 @@ export function registerOnboarding(app: Hono<any, any, any>) {
       .map(([k, v]) => ({ name: topSpelling(v), faculty: facOfDep.has(k) ? topSpelling(facOfDep.get(k)!) : null }))
       .sort((a, b) => a.name.localeCompare(b.name))
       .slice(0, 120);
-    return json({ curated: false, faculties, departments });
+    return json({ curated: false, faculties, departments, tree: [], levels: [] });
   });
 
   // Everything the last onboarding step shows, in one round trip:

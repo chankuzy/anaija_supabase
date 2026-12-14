@@ -12,8 +12,15 @@ const KINDS: Record<string, string[] | null> = {
   all: null,
   unread: null,
   likes: ["like", "story_like", "repost", "milestone"],
-  comments: ["comment", "reply", "mention"],
+  comments: ["comment", "reply", "mention", "course_answer"],
   follows: ["follow", "follow_back"],
+  // Course Desks and communities.
+  spaces: [
+    "course_announcement", "course_material", "course_material_update", "course_event", "course_event_change",
+    "course_question", "course_answer", "course_reply", "course_accepted", "course_deadline",
+    "community_request", "community_decision", "community_announcement", "community_moderation", "session_live",
+    "moment_live", "moment_soon", "moment_reveal", "moment_ended", "moment_answer", "moment_challenge", "moment_mod",
+  ],
 };
 // Kinds that are meaningless once their post is gone/inactive.
 const NEEDS_POST = new Set(["like", "repost", "comment", "reply", "post_new", "inquiry", "story_like", "story_reply"]);

@@ -850,3 +850,9 @@ enabled = true
 verify_jwt = false
 import_map = "./functions/platform/deno.json"
 entrypoint = "./functions/platform/index.ts"
+
+[functions.wallet]
+enabled = true
+verify_jwt = false
+import_map = "./functions/wallet/deno.json"
+entrypoint = "./functions/wallet/index.ts"

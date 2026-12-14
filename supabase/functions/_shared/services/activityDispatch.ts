@@ -1,6 +1,6 @@
 import type { SupabaseClient } from "../auth.ts";
 import { sendPushToUser, type PushPayload } from "./pushService.ts";
-import { shouldPush, getPreferences } from "./preferencesService.ts";
+import { pushBlock, getPreferences } from "./preferencesService.ts";
 import { isViewingEntity } from "./presenceService.ts";
 import { isRateLimited, recordPushSent } from "./rateLimitService.ts";
 import { buildCtx } from "./activityService.ts";
@@ -13,10 +13,16 @@ const BACKOFF_MIN = [1, 2, 4, 8, 16];
 const SWEEP_LIMIT = 200;
 const SWEEP_CONCURRENCY = 10;
 
-type Outcome = { status: "sent" | "suppressed" | "retry" | "dead"; reason?: string; error?: string };
+type Outcome = { status: "sent" | "suppressed" | "retry" | "dead"; reason?: string; error?: string; holdUntil?: string };
 const supp = (reason: string): Outcome => ({ status: "suppressed", reason });
+// A hold is not a failure: it keeps the row for later and does not use up an attempt.
+const hold = (reason: string, holdUntil: string): Outcome => ({ status: "retry", reason, holdUntil });
+const HOLD_REASONS = new Set(["quiet_hours", "rate_limited"]);
+const RATE_HOLD_MS = 60 * 60_000;
+const MAX_HOLD_AGE_MS = 48 * 60 * 60_000;
+const LIVE_HOLD_AGE_MS = 60 * 60_000;
 
-// Notification kind -> the preference category that governs its push. Course Desk kinds have their own three switches.
+// Notification kind -> the preference category that governs its push.
 const PREF_TYPE: Record<string, string> = {
   like: "like", story_like: "like", milestone: "like", repost: "repost",
   comment: "comment", reply: "comment", mention: "comment",
@@ -24,8 +30,58 @@ const PREF_TYPE: Record<string, string> = {
   course_announcement: "course_updates", course_material: "course_updates", course_material_update: "course_updates",
   course_event: "course_updates", course_event_change: "course_updates",
   course_question: "course_discussions", course_answer: "course_discussions", course_reply: "course_discussions",
+  course_accepted: "course_discussions",
   course_deadline: "course_reminders",
+  community_request: "community_updates", community_decision: "community_updates",
+  community_announcement: "community_updates", community_moderation: "community_updates",
+  session_live: "community_updates",
+  moment_live: "community_updates", moment_soon: "community_updates", moment_reveal: "community_updates",
+  moment_ended: "community_updates", moment_answer: "community_updates", moment_challenge: "community_updates",
+  moment_mod: "community_updates",
+  discovery: "discoveries",
 };
+
+// Moderation and join decisions: no category switch, quiet hours or rate limit.
+const ALWAYS_PUSH = new Set(["community_moderation", "community_decision", "moment_mod"]);
+// Only useful while it is happening.
+const LIVE_KINDS = new Set(["session_live", "moment_live", "moment_soon"]);
+
+// Important announcements and cancellations may interrupt quiet hours.
+function isUrgent(item: any): boolean {
+  const p = (item.last_payload ?? {}) as Record<string, unknown>;
+  if (item.kind === "course_announcement" || item.kind === "community_announcement") return !!p.important;
+  return item.kind === "course_event_change" && p.change === "cancelled";
+}
+
+// activity_items timestamps can come back without a zone; they are UTC.
+const utcMs = (s: string) => Date.parse(/(Z|[+-]\d\d(:?\d\d)?)$/i.test(s) ? s : `${s}Z`);
+
+// A held push that is no longer worth sending.
+function staleAfterHold(row: any, item: any): boolean {
+  if (!HOLD_REASONS.has(row.reason)) return false;
+  const age = Date.now() - utcMs(item.last_event_at);
+  if (age > MAX_HOLD_AGE_MS) return true;
+  if (LIVE_KINDS.has(item.kind) && age > LIVE_HOLD_AGE_MS) return true;
+  if (item.kind !== "course_deadline") return false;
+  const startsAt = Date.parse(String(item.last_payload?.starts_at ?? ""));
+  return Number.isFinite(startsAt) && startsAt <= Date.now();
+}
+
+// After a hold, several rows for the same item or chat can come due together: only the newest one sends.
+async function superseded(supabase: SupabaseClient, row: any): Promise<boolean> {
+  if (!HOLD_REASONS.has(row.reason)) return false;
+  let q = supabase.from("push_outbox").select("id", { count: "exact", head: true })
+    .eq("recipient_id", row.recipient_id).gt("id", row.id).in("status", ["pending", "retry", "sending", "sent"]);
+  q = row.kind === "message"
+    ? q.eq("kind", "message").eq("conversation_id", row.conversation_id)
+    : q.eq("collapse_key", row.collapse_key);
+  const { count, error } = await q;
+  if (error) {
+    console.error("superseded lookup failed", row.id, error.message);
+    return false;
+  }
+  return (count ?? 0) > 0;
+}
 
 const clip = (s: string | null | undefined, n: number) => {
   const t = (s ?? "").replace(/\s+/g, " ").trim();
@@ -80,15 +136,19 @@ export async function dispatchOne(supabase: SupabaseClient, id: number) {
     out = { status: "retry", error: String((e as any)?.message ?? e) };
   }
 
-  const attempts = (row.attempts ?? 0) + 1;
+  const held = !!out.holdUntil;
+  const attempts = (row.attempts ?? 0) + (held ? 0 : 1);
   let status = out.status;
-  if (status === "retry" && attempts >= MAX_ATTEMPTS) status = "dead";
+  if (status === "retry" && !held && attempts >= MAX_ATTEMPTS) status = "dead";
+  let nextAttempt = row.next_attempt_at;
+  if (held) nextAttempt = out.holdUntil;
+  else if (status === "retry") {
+    nextAttempt = new Date(Date.now() + BACKOFF_MIN[Math.min(attempts - 1, BACKOFF_MIN.length - 1)] * 60_000).toISOString();
+  }
   await supabase.from("push_outbox").update({
     status, attempts, reason: out.reason ?? null, last_error: out.error ?? null,
     sent_at: status === "sent" ? new Date().toISOString() : null,
-    next_attempt_at: status === "retry"
-      ? new Date(Date.now() + BACKOFF_MIN[Math.min(attempts - 1, BACKOFF_MIN.length - 1)] * 60_000).toISOString()
-      : row.next_attempt_at,
+    next_attempt_at: nextAttempt,
   }).eq("id", id);
   return { ok: true, status, reason: out.reason };
 }
@@ -96,17 +156,21 @@ export async function dispatchOne(supabase: SupabaseClient, id: number) {
 async function gates(
   supabase: SupabaseClient, userId: number, prefType: string,
   viewing: { entityType: string; entityId: number | null } | null,
-): Promise<string | null> {
-  if (!(await shouldPush(supabase, userId, prefType))) return "preferences";
+  opts: { ignoreCategory?: boolean; ignoreQuietHours?: boolean; ignoreRateLimit?: boolean } = {},
+): Promise<Outcome | null> {
+  const block = await pushBlock(supabase, userId, prefType, opts);
+  if (block) return block.reason === "quiet_hours" ? hold("quiet_hours", block.until) : supp("preferences");
   const { data: pres } = await supabase.from("user_presence")
     .select("screen, entity_type, entity_id, updated_at").eq("user_id", userId).maybeSingle();
   if (pres && Date.now() - new Date(pres.updated_at).getTime() < 45_000) {
-    if (pres.entity_type === "activity" || pres.screen === "activity") return "viewing_activity";
+    if (pres.entity_type === "activity" || pres.screen === "activity") return supp("viewing_activity");
   }
   if (viewing?.entityId && await isViewingEntity(supabase, userId, viewing.entityType, viewing.entityId)) {
-    return "recipient_viewing_entity";
+    return supp("recipient_viewing_entity");
   }
-  if (await isRateLimited(supabase, userId, prefType)) return "rate_limited";
+  if (!opts.ignoreRateLimit && await isRateLimited(supabase, userId, prefType)) {
+    return hold("rate_limited", new Date(Date.now() + RATE_HOLD_MS).toISOString());
+  }
   return null;
 }
 
@@ -163,9 +227,10 @@ async function processMessage(supabase: SupabaseClient, row: any): Promise<Outco
   if (part.is_muted) return supp("muted");
   if (part.request_status === "declined") return supp("declined");
   if (part.last_read_at && new Date(part.last_read_at + "Z") >= new Date(msg.created_at + "Z")) return supp("already_read");
+  if (await superseded(supabase, row)) return supp("superseded");
 
-  const why = await gates(supabase, row.recipient_id, "message", { entityType: "conversations", entityId: row.conversation_id });
-  if (why) return supp(why);
+  const blocked = await gates(supabase, row.recipient_id, "message", { entityType: "conversations", entityId: row.conversation_id });
+  if (blocked) return blocked;
 
   const { count } = await supabase.from("messages").select("id", { count: "exact", head: true })
     .eq("conversation_id", row.conversation_id).neq("sender_id", row.recipient_id)
@@ -215,6 +280,8 @@ async function processActivity(supabase: SupabaseClient, row: any): Promise<Outc
   if (!item || item.retracted_at || item.dismissed_at) return supp("item_unavailable");
   if (item.read_at) return supp("already_read");
   if (item.expires_at && new Date(item.expires_at).getTime() < Date.now()) return supp("expired");
+  if (staleAfterHold(row, item)) return supp("stale");
+  if (await superseded(supabase, row)) return supp("superseded");
   if (row.event_id) {
     const { data: ev } = await supabase.from("activity_events").select("retracted_at").eq("id", row.event_id).maybeSingle();
     if (ev?.retracted_at) return supp("event_retracted");
@@ -224,12 +291,15 @@ async function processActivity(supabase: SupabaseClient, row: any): Promise<Outc
   if (!me) return supp("recipient_gone");
   const ctx = await buildCtx(supabase, { id: me.id, username: me.username ?? "" }, [item]);
   const post = item.content_id ? ctx.posts.get(item.content_id) : undefined;
-  if (item.content_id && post && !post.active && !String(item.kind).startsWith("story")) return supp("content_gone");
+  const always = ALWAYS_PUSH.has(item.kind);
+  // A removal notice is about content that is gone by definition.
+  if (!always && item.content_id && post && !post.active && !String(item.kind).startsWith("story")) return supp("content_gone");
 
   const prefType = PREF_TYPE[item.kind] ?? "other";
-  const why = await gates(supabase, row.recipient_id, prefType,
-    item.content_id ? { entityType: "posts", entityId: item.content_id } : null);
-  if (why) return supp(why);
+  const blocked = await gates(supabase, row.recipient_id, prefType,
+    item.content_id ? { entityType: "posts", entityId: item.content_id } : null,
+    { ignoreCategory: always, ignoreQuietHours: always || isUrgent(item), ignoreRateLimit: always });
+  if (blocked) return blocked;
 
   const view = renderActivity(item, ctx);
   const first = item.actors_preview?.length ? ctx.actors.get(item.actors_preview[0]) : undefined;

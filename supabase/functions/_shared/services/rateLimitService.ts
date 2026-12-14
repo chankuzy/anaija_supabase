@@ -15,6 +15,8 @@ const HOURLY_LIMITS: Record<string, number> = {
   course_updates: 30,
   course_discussions: 30,
   course_reminders: 30,
+  community_updates: 20,
+  discoveries: 5,
 };
 const DEFAULT_HOURLY_LIMIT = 20;
 

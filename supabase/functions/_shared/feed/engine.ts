@@ -25,6 +25,13 @@ function isReelPost(p: any): boolean {
   if (p.video_url || media.some((m) => m.type === "video")) return true;
   return !!p.audio?.enabled && !!p.audio?.url && media.some((m) => m.type === "image");
 }
+
+// Documents (PDF, Word, slides, ...) never appear in any feed. SQL keeps them out of every candidate pool
+// (feed_pool_base, feed_chrono_pool); this re-checks the hydrated post so a session built before that rule
+// can never deliver one.
+function isDocumentPost(p: unknown): boolean {
+  return (p as { subtype?: string | null } | null)?.subtype === "document";
+}
 export type PeopleProvider = (ctx: { supabase: SupabaseClient; viewerId: number; sessionId: string }) =>
   Promise<{ id: number; reason: string }[]>;
 
@@ -321,6 +328,8 @@ export async function getFeed(req: FeedRequest): Promise<FeedResult> {
   // 4. hydrate + type ------------------------------------------------------------------------------
   const postIds = slice.filter((i): i is Extract<SessionItem, { t: "post" }> => i.t === "post").map((i) => i.id);
   const hydrated = await hydratePosts(supabase, viewerId, postIds, req.cdnBase);
+  // Documents never appear in a feed. Candidates exclude them in SQL; this catches sessions built before that rule.
+  for (const [id, post] of hydrated) if (isDocumentPost(post)) hydrated.delete(id);
 
   const typed: Record<string, unknown>[] = [];
   const trace: Record<string, unknown>[] = [];

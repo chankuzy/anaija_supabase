@@ -15,9 +15,10 @@ import { getMarketplacePage } from "../_shared/services/marketplaceFeed.ts";
 const CDN_BASE = Deno.env.get("CDN_BASE_URL") ?? "";
 
 // Routes (full path as the function sees it):
-//   /marketplace/index?campus&institution_id&category_id&subtype&min_price&max_price&condition&cursor&listing_type&sort
+//   /marketplace/index?category_id&subtype&min_price&max_price&condition&cursor&listing_type&sort
 //     sort = relevance | newest | price_asc | price_desc (all page by keyset cursor)
-//     campus=1 limits the list to the viewer's own institution
+//     The marketplace is campus-only: the viewer sees listings from sellers on their own campus. The campus is read
+//     from the viewer's account here, never from the request. No campus on the account -> empty page, no_campus: true.
 //   /marketplace/show|inquire|inquiries|available|reserve|sold/:postId
 // Legacy names (marketplace-show/12 ...) are rewritten to these by the web proxy.
 // app.all() keeps parity with the old functions, which never checked the HTTP method.
@@ -42,15 +43,12 @@ app.all("/index", async (c) => {
   const userId = await requireAuth(c.req.raw, supabase);
   const p = new URL(c.req.url).searchParams;
 
-  let institutionId = p.get("institution_id") ? parseInt(p.get("institution_id")!, 10) : undefined;
-  if (p.get("campus") === "1") {
-    const { data: me } = await supabase.from("users").select("institution_id").eq("id", userId).maybeSingle();
-    // No institution on the account: -1 matches nothing, so the campus view is empty instead of silently global.
-    institutionId = me?.institution_id ?? -1;
-  }
+  const { data: me, error: meErr } = await supabase.from("users").select("institution_id").eq("id", userId).maybeSingle();
+  if (meErr) throw meErr;
+  if (!me?.institution_id) return json({ listings: [], next_cursor: null, has_more: false, no_campus: true });
 
   const result = await getMarketplacePage(supabase, userId, CDN_BASE, {
-    institutionId,
+    institutionId: me.institution_id,
     categoryId: p.get("category_id") ? parseInt(p.get("category_id")!, 10) : undefined,
     subtype: p.get("subtype") ?? undefined,
     minPrice: p.get("min_price") ? parseFloat(p.get("min_price")!) : undefined,

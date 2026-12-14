@@ -5,10 +5,12 @@ import {
   listActivity, markSeen, markRead, dismissItem, getCounts, listTargets,
 } from "../_shared/services/activityService.ts";
 import { dispatchOne, sweep } from "../_shared/services/activityDispatch.ts";
+import { discoverySweep } from "../_shared/opportunity/notify.ts";
 
 // Routes (all under /functions/v1/activity/...):
 //   GET  list?filter=&cursor=    POST seen {up_to}    POST read {id|all}
 //   POST dismiss {id}            GET  counts          POST dispatch  (DB webhook + cron, no user token)
+//   POST discovery  (daily cron, x-cron-secret)
 Deno.serve(async (req) => {
   const cors = handleCors(req);
   if (cors) return cors;
@@ -28,6 +30,14 @@ Deno.serve(async (req) => {
       if (body?.sweep) return json(await sweep(supabase));
       const id = Number(body?.record?.id);
       return json(id ? await dispatchOne(supabase, id) : { ok: true });
+    }
+
+    if (action === "discovery") {
+      // This one creates notifications, so the secret is mandatory.
+      const { data: allowed, error } = await supabase.rpc("discovery_cron_ok", { p_secret: req.headers.get("x-cron-secret") ?? "" });
+      if (error) throw error;
+      if (allowed !== true) return json({ message: "Unauthorized." }, 401);
+      return json(await discoverySweep(supabase));
     }
 
     const userId = await requireAuth(req, supabase);

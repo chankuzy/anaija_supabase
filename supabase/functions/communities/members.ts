@@ -79,7 +79,7 @@ export function registerMembers(app: Hono<any, any, any>) {
     const { supabase, userId, a, body } = await staffAccess(c, "admin");
     const uid = int(body?.user_id);
     if (!uid || !["member", "moderator", "admin"].includes(body?.role)) return json({ message: "user_id and role are required." }, 422);
-    if (body.role === "admin" && a.role !== "owner") throw new HttpError(403, "Only the owner can appoint admins.");
+    if (body.role === "admin" && a.role !== "owner") throw new HttpError(403, "Only the Community Leader can appoint admins.");
     const role = await target(supabase, a.community.id, uid);
     if (!role) throw new HttpError(404, "Not a member.");
     mustOutrank(a, role);

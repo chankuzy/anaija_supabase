@@ -32,10 +32,11 @@ export async function issueToken(
   supabase: SupabaseClient,
   userId: number,
   deviceName = "mobile",
+  ttlMs: number = TOKEN_TTL_DAYS * 86_400_000,
 ): Promise<string> {
   const plaintext = randomTokenString();
   const hashed = await sha256Hex(plaintext);
-  const expiresAt = new Date(Date.now() + TOKEN_TTL_DAYS * 86_400_000).toISOString();
+  const expiresAt = new Date(Date.now() + ttlMs).toISOString();
 
   const { data, error } = await supabase
     .from("personal_access_tokens")
@@ -53,7 +54,7 @@ export async function issueToken(
   return `${data.id}|${plaintext}`;
 }
 
-export async function verifyToken(supabase: SupabaseClient, token: string): Promise<number | null> {
+export async function verifyToken(supabase: SupabaseClient, token: string, requiredName?: string): Promise<number | null> {
   const sep = token.indexOf("|");
   if (sep === -1) return null;
 
@@ -61,13 +62,14 @@ export async function verifyToken(supabase: SupabaseClient, token: string): Prom
   const plaintext = token.slice(sep + 1);
   const hashed = await sha256Hex(plaintext);
 
-  const { data, error } = await supabase
+  let q: any = supabase
     .from("personal_access_tokens")
     .select("id, tokenable_id, expires_at")
     .eq("id", id)
     .eq("token", hashed)
-    .eq("tokenable_type", TOKENABLE_TYPE)
-    .maybeSingle();
+    .eq("tokenable_type", TOKENABLE_TYPE);
+  if (requiredName) q = q.eq("name", requiredName);
+  const { data, error } = await q.maybeSingle();
 
   if (error) throw error;
   if (!data) return null;
@@ -114,4 +116,13 @@ export async function verifyTokenOptional(req: Request, supabase: SupabaseClient
   if (!header || !header.startsWith("Bearer ")) return null;
   const token = header.slice(7).trim();
   return await verifyToken(supabase, token);
+}
+
+// Control-room sessions only: the token must be one issued by /platform/admin/login.
+export async function requireAdminAuth(req: Request, supabase: SupabaseClient): Promise<number> {
+  const header = req.headers.get("Authorization");
+  if (!header || !header.startsWith("Bearer ")) throw new AuthError("Unauthenticated.");
+  const userId = await verifyToken(supabase, header.slice(7).trim(), "admin-console");
+  if (userId === null) throw new AuthError("Unauthenticated.");
+  return userId;
 }

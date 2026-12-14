@@ -2,7 +2,10 @@
 // community access override read it from here. Roles live in platform_staff, never on users or community_members.
 import type { SupabaseClient } from "../auth.ts";
 
-export const STAFF_ROLES = ["super_admin", "comms_admin", "editor", "moderator", "analyst"] as const;
+export const STAFF_ROLES = [
+  "super_admin", "comms_admin", "editor", "moderator", "analyst",
+  "economy_manager", "verified_ops", "vendor_manager", "support",
+] as const;
 export type StaffRole = (typeof STAFF_ROLES)[number];
 
 export const CAPS = [
@@ -13,6 +16,8 @@ export const CAPS = [
   "desks.view", "desks.verify",
   "campaigns.create", "campaigns.approve", "campaigns.broadcast_all",
   "analytics.view", "audit.view",
+  "economy.view", "economy.configure", "economy.adjust", "rewards.review",
+  "orders.view", "orders.manage", "vendors.manage",
 ] as const;
 export type Cap = (typeof CAPS)[number];
 
@@ -27,6 +32,10 @@ export const ROLE_CAPS: Record<StaffRole, readonly Cap[]> = {
   editor: ["accounts.view", "content.write", "campaigns.create", "analytics.view"],
   moderator: ["communities.moderate", "desks.view"],
   analyst: ["accounts.view", "analytics.view"],
+  economy_manager: ["accounts.view", "economy.view", "economy.configure", "rewards.review", "analytics.view", "audit.view"],
+  verified_ops: ["orders.view", "orders.manage"],
+  vendor_manager: ["vendors.manage", "orders.view"],
+  support: ["accounts.view", "orders.view"],
 };
 
 export const hasCap = (role: StaffRole | null | undefined, cap: Cap): boolean =>

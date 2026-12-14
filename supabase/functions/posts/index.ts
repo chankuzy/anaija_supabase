@@ -1,4 +1,5 @@
 /// <reference path="../_shared/deno-shim.d.ts" />
+import { awardDailyParticipation, background } from "../_shared/services/shishiService.ts";
 import { Hono } from "hono";
 import { serviceClient, requireAuth, AuthError } from "../_shared/auth.ts";
 import { json, handleCors } from "../_shared/response.ts";
@@ -105,6 +106,11 @@ app.all("/store", async (c) => {
   }
 
   // New-post alerts for followers are created by the trg_activity_post DB trigger.
+
+  // Shishi: publishing a real post or listing counts as participation. Stories don't. Never blocks the response.
+  if (post.type !== "story" && (body.media?.length || body.content || post.type === "listing")) {
+    background(awardDailyParticipation(supabase, userId));
+  }
 
   return json({
     post_id: post.id,

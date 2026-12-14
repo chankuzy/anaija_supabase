@@ -1,5 +1,6 @@
 import type { SupabaseClient } from "../auth.ts";
-import { batchAttachAudio, formatListing, getBookmarkedIds, getLikedIds } from "./feedService.ts";
+import { batchAttachAudio } from "./audioAssetService.ts";
+import { formatListing, getBookmarkedIds, getLikedIds } from "./feedService.ts";
 
 const PAGE_SIZE = 20;
 export const MARKET_SORTS = ["relevance", "newest", "price_asc", "price_desc"] as const;

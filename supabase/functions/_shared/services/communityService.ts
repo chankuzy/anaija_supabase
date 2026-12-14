@@ -5,6 +5,7 @@ import { formatPost } from "./feedService.ts";
 import { batchAttachAudio } from "./audioAssetService.ts";
 import { getFacePile } from "./communityFaces.ts";
 import { ACTIONS, HttpError, ROLES, canRead, loadAccess, rank, viewerCan, type Access } from "./communityAccess.ts";
+import { academicUnit, linkUnit } from "./academicUnits.ts";
 
 const PAGE_SIZE = 20;
 const MAX_CURSOR = Number.MAX_SAFE_INTEGER;
@@ -73,6 +74,7 @@ export async function formatCommunities(supabase: SupabaseClient, rows: any[], v
       join_policy: c.join_policy,
       read_policy: c.read_policy,
       status: c.status,
+      academic_origin: c.academic_origin ?? null,
       is_member: roles.has(c.id),
       my_role: roles.get(c.id) ?? null,
       request_status: pending.has(c.id) ? "pending" : null,
@@ -309,6 +311,10 @@ export async function createCommunity(supabase: SupabaseClient, userId: number, 
   if ((recent ?? 0) >= 3) throw new HttpError(429, "You can create up to 3 communities a day.");
 
   const { f, e } = buildFields(body, userId, null);
+  const wantsCampus = (body as any)?.institution_id !== undefined && (body as any)?.institution_id !== null;
+  const unit = await academicUnit(supabase, wantsCampus ? Number(user.institution_id) || null : null, (body as any)?.academic_unit_id);
+  if (unit.error) e.academic_unit_id = unit.error;
+  if (unit.id) { delete f.faculty; delete f.department; } // the unit is the authority; the trigger writes the text
   const wanted = (body as any)?.institution_id;
   if (wanted !== undefined && wanted !== null) {
     if (!user.institution_id || Number(wanted) !== Number(user.institution_id)) e.institution_id = "You can only link your own campus.";
@@ -320,7 +326,10 @@ export async function createCommunity(supabase: SupabaseClient, userId: number, 
   for (let i = 0; i < 6; i++) {
     const slug = i === 0 ? base : `${base}-${suffix()}`;
     const { data, error } = await supabase.rpc("community_create", { p_creator: userId, p: { ...f, slug } });
-    if (!error) return data as number;
+    if (!error) {
+      await linkUnit(supabase, data as number, unit.id);
+      return data as number;
+    }
     if ((error as { code?: string }).code !== "23505") throw error;
   }
   throw new HttpError(409, "Couldn't find a free link for that name. Try a different name.");
@@ -328,6 +337,9 @@ export async function createCommunity(supabase: SupabaseClient, userId: number, 
 
 export async function updateCommunity(supabase: SupabaseClient, a: Access, actorId: number, body: unknown) {
   const { f, e } = buildFields(body, actorId, a.community);
+  const unit = await academicUnit(supabase, a.community.institution_id ?? null, (body as any)?.academic_unit_id);
+  if (unit.error) e.academic_unit_id = unit.error;
+  if (unit.id) { f.academic_unit_id = unit.id; delete f.faculty; delete f.department; }
   if (Object.keys(e).length) throw new HttpError(422, "Validation failed.", e);
   if (!Object.keys(f).length) return;
   f.updated_at = new Date().toISOString();

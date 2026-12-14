@@ -14,6 +14,7 @@ import { registerPrefs } from "./prefs.ts";
 import { registerPulse } from "./pulse.ts";
 import { registerDesks } from "./desks.ts";
 import { registerOnboarding } from "./onboarding.ts";
+import { registerInsights } from "./insights.ts";
 
 // One function for every community operation (the project is at its edge-function limit).
 //   core:       discover mine show feed create update
@@ -24,6 +25,7 @@ import { registerOnboarding } from "./onboarding.ts";
 //   pulse:      pulse (what is happening across the viewer's own communities)
 //   desks:      desk-create desk-update desk-verify desk-assistant desk desk-track desk-stats related (Course Desks)
 //   onboarding: onboarding-options onboarding-picks onboarding-event (first-session setup)
+//   insights:   insights insights-content (Community Leader + admins) track (members; community and post opens)
 const app = new Hono().basePath("/communities");
 
 app.use("*", async (c, next) => {
@@ -52,5 +54,6 @@ registerPrefs(app);
 registerPulse(app);
 registerDesks(app);
 registerOnboarding(app);
+registerInsights(app);
 
 Deno.serve(app.fetch);
