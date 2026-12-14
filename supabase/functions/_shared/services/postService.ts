@@ -5,6 +5,7 @@ import { MEDIA_LIMITS } from "../mediaLimits.ts";
 import { normalizeVisibility } from "../visibility.ts";
 import { prepareStructured, type Prepared } from "./contentKinds.ts";
 import { resolvePublisher } from "./contentAccess.ts";
+import { background, rewardPost } from "./shishiService.ts";
 
 export const TYPE_POST = "post";
 export const TYPE_STORY = "story";
@@ -351,6 +352,16 @@ export async function createPost(
     // a "duplicate" that has no media.
     await discardPost(supabase, post.id);
     throw e;
+  }
+
+  // Shishi: one meaningful-participation reward per day. Never blocks or fails the publish; a no-op while the economy is off.
+  if (!opts.trustedSource && type !== TYPE_STORY) {
+    background(rewardPost(supabase, userId, {
+      id: post.id,
+      caption: structured?.caption ?? input.caption ?? null,
+      hasMedia: (input.media?.length ?? 0) > 0,
+      hasStructured: !!structured,
+    }));
   }
 
   return post;

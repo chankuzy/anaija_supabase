@@ -50,7 +50,7 @@ app.get("/ledger", async (c) => {
   const n = parseInt(c.req.query("cursor") ?? "", 10);
   const cursor = Number.isFinite(n) && n > 0 ? n : Number.MAX_SAFE_INTEGER;
   const { data, error } = await supabase.from("shishi_ledger")
-    .select("id, kind, source, avail_delta, pend_delta, rule_key, reason, created_at")
+    .select("id, kind, source, avail_delta, pend_delta, rule_key, created_at")
     .eq("user_id", userId).lt("id", cursor).order("id", { ascending: false }).limit(31);
   if (error) throw error;
   const rows = data ?? [];
@@ -67,7 +67,7 @@ app.get("/ledger", async (c) => {
       id: r.id, kind: r.kind, source: r.source,
       available_change: r.avail_delta, pending_change: r.pend_delta,
       label: r.rule_key ? (label.get(r.rule_key) ?? null) : null,
-      reason: r.reason, created_at: r.created_at,
+      created_at: r.created_at,
     })),
     next_cursor: rows.length > 30 ? String(page[page.length - 1].id) : null,
   });

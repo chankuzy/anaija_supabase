@@ -34,3 +34,97 @@ export function background(p: Promise<unknown>) {
   const rt = (globalThis as any).EdgeRuntime;
   if (rt?.waitUntil) rt.waitUntil(safe);
 }
+
+// ── participation quality gates ─────────────────────────────────────────────────────────────────
+// DEV DEFAULTS, not policy. Raw likes, shares, views and app opens never reach this code.
+export const QUALITY = {
+  postMinChars: 20,
+  postMinWords: 3,
+  commentMinChars: 30,
+  commentMinWords: 4,
+  postDuplicateLookback: 8,
+  commentDuplicateLookback: 10,
+};
+
+const RULE = "participation.daily";
+const CAP_REASONS = new Set(["daily_cap", "weekly_cap", "user_cap", "budget_exhausted"]);
+
+// Text that counts toward "meaningful": links, @mentions, #hashtags, emoji and punctuation are stripped.
+const norm = (s: string) =>
+  s.toLowerCase()
+    .replace(/https?:\/\/\S+/g, " ")
+    .replace(/[@#]\w+/g, " ")
+    .replace(/[^\p{L}\p{N}\s]/gu, " ")
+    .replace(/\s+/g, " ")
+    .trim();
+
+function meaningful(text: string, minChars: number, minWords: number): boolean {
+  const n = norm(text);
+  return n.length >= minChars && new Set(n.split(" ")).size >= minWords;
+}
+
+// Is the participation rule live? Cached 30s per isolate so an off economy costs almost nothing.
+let live: { v: boolean; at: number } | null = null;
+async function participationLive(supabase: SupabaseClient): Promise<boolean> {
+  if (live && Date.now() - live.at < 30_000) return live.v;
+  const [{ data: cfg }, { data: rule }] = await Promise.all([
+    supabase.from("shishi_config").select("value").eq("key", "economy_enabled").maybeSingle(),
+    supabase.from("shishi_reward_rules").select("active").eq("key", RULE).maybeSingle(),
+  ]);
+  const v = cfg?.value === true && rule?.active === true;
+  live = { v, at: Date.now() };
+  return v;
+}
+
+// Users already settled for today in this isolate (awarded, or capped): skip all further work.
+const settled = new Map<number, string>();
+async function award(supabase: SupabaseClient, userId: number) {
+  const day = lagosDay();
+  const r = await awardDailyParticipation(supabase, userId);
+  if (r.awarded || (r.reason && CAP_REASONS.has(r.reason))) {
+    if (settled.size > 5000) settled.clear();
+    settled.set(userId, day);
+  }
+}
+const isSettled = (userId: number) => settled.get(userId) === lagosDay();
+
+/** Call after a post/listing has been fully created. Never throws. */
+export async function rewardPost(
+  supabase: SupabaseClient, userId: number,
+  post: { id: number; caption: string | null; hasMedia: boolean; hasStructured: boolean },
+) {
+  try {
+    if (!(await participationLive(supabase)) || isSettled(userId)) return;
+    const caption = post.caption ?? "";
+    const ok = post.hasStructured || post.hasMedia || meaningful(caption, QUALITY.postMinChars, QUALITY.postMinWords);
+    if (!ok) return;
+    const cap = norm(caption);
+    if (cap) {
+      const { data } = await supabase.from("posts").select("caption").eq("user_id", userId).neq("id", post.id)
+        .order("id", { ascending: false }).limit(QUALITY.postDuplicateLookback);
+      if ((data ?? []).some((r: any) => norm(r.caption ?? "") === cap)) return;
+    }
+    await award(supabase, userId);
+  } catch (e) {
+    console.error("[shishi] rewardPost failed", e);
+  }
+}
+
+/** Call after a comment/answer has been saved. Own-content and repeated comments never qualify. Never throws. */
+export async function rewardComment(
+  supabase: SupabaseClient, userId: number,
+  c: { id: number; body: string; postOwnerId: number | null; parentOwnerId: number | null },
+) {
+  try {
+    if (!(await participationLive(supabase)) || isSettled(userId)) return;
+    if (c.postOwnerId === userId || c.parentOwnerId === userId) return;
+    if (!meaningful(c.body, QUALITY.commentMinChars, QUALITY.commentMinWords)) return;
+    const body = norm(c.body);
+    const { data } = await supabase.from("comments").select("body").eq("user_id", userId).neq("id", c.id)
+      .order("id", { ascending: false }).limit(QUALITY.commentDuplicateLookback);
+    if ((data ?? []).some((r: any) => norm(r.body ?? "") === body)) return;
+    await award(supabase, userId);
+  } catch (e) {
+    console.error("[shishi] rewardComment failed", e);
+  }
+}

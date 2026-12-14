@@ -1,6 +1,7 @@
 import type { SupabaseClient } from "../auth.ts";
 import { isStaff, loadAccess } from "./communityAccess.ts";
 import { isMuted, trackDeskFirstAction } from "./deskGuard.ts";
+import { background, rewardComment } from "./shishiService.ts";
 
 const PAGE_SIZE = 20;
 
@@ -251,10 +252,12 @@ export async function createComment(
   // Desk questions take answers only.
   if (question && parentId) return { repliesNotAllowed: true as const };
 
+  let parentOwner: number | null = null;
   if (parentId) {
     const { data: p } = await supabase.from("comments").select("id, user_id")
       .eq("id", parentId).eq("post_id", postId).is("parent_id", null).is("deleted_at", null).maybeSingle();
     if (!p) return { parentNotFound: true as const };
+    parentOwner = p.user_id;
   }
 
   // Images: only on answers to a Course Desk question. Verified before anything is written.
@@ -295,6 +298,9 @@ export async function createComment(
   }
 
   if (deskId) await trackDeskFirstAction(supabase, deskId, userId);
+
+  // Shishi: a meaningful comment/answer counts as participation (never on your own content). No-op while the economy is off.
+  background(rewardComment(supabase, userId, { id: comment.id, body, postOwnerId: post.user_id, parentOwnerId: parentOwner }));
 
   // Comment / reply / mention notifications are produced by the comments trigger (activity_events).
 
