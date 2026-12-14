@@ -28,17 +28,6 @@ export function awardDailyParticipation(supabase: SupabaseClient, userId: number
   return awardShishi(supabase, userId, "participation.daily", "day", lagosDay());
 }
 
-const lagosDay = () => new Intl.DateTimeFormat("en-CA", { timeZone: "Africa/Lagos" }).format(new Date());
-
-/**
- * One award per user per Lagos day, however many qualifying actions happen (the day is the reference, so the
- * idempotency key repeats). Call ONLY after the action has passed its own server-side quality checks.
- * Never throws; a no-op while the economy is off or the rule is inactive.
- */
-export function awardDailyParticipation(supabase: SupabaseClient, userId: number) {
-  return awardShishi(supabase, userId, "participation.daily", "day", lagosDay());
-}
-
 /** Keeps a side-effect alive after the response is sent (Supabase EdgeRuntime), and swallows its errors. */
 export function background(p: Promise<unknown>) {
   const safe = p.catch((e) => console.error("[shishi] background task failed", e));
