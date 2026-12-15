@@ -8,7 +8,7 @@ Deno.serve(async (req) => {
   if (req.method === "OPTIONS") return new Response("ok", { headers: corsHeaders });
 
   try {
-    const { provider, token } = await req.json();
+    const { provider, token, ref } = await req.json();
 
     if (provider !== "google") {
       return json({ message: `Unsupported provider: ${provider}` }, 422);
@@ -67,6 +67,12 @@ Deno.serve(async (req) => {
         .select().single();
       if (createErr) throw createErr;
       user = created;
+
+      // Referral attribution: only ever for a brand-new account, and a failure here never blocks sign-in.
+      if (typeof ref === "string" && ref.length >= 4 && ref.length <= 16) {
+        const { error: refErr } = await supabase.rpc("referral_attach", { p_invitee: user.id, p_code: ref });
+        if (refErr) console.error("[referral] attach failed", refErr.message);
+      }
     } else if (googleUser.avatar && !user.avatar_key) {
       const { data: updated, error: updErr } = await supabase
         .from("users").update({ avatar: googleUser.avatar }).eq("id", user.id).select().single();

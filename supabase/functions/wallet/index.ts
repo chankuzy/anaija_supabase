@@ -4,10 +4,14 @@ import { AuthError, requireAuth, serviceClient } from "../_shared/auth.ts";
 import { resolveAvatarUrl } from "../_shared/avatar.ts";
 import { json, handleCors } from "../_shared/response.ts";
 
-// Routes (full path as the function sees it), all read-only. Balances only ever change inside SQL (shishi_post).
+// Routes (full path as the function sees it). Balances only ever change inside SQL (shishi_post / shishi_award).
 //   /wallet               own balances + lifetime totals
 //   /wallet/ledger        own history, cursor-paginated (?cursor=<ledger id>)
 //   /wallet/leaderboard   weekly contribution ranking: names and earned totals only, never balances
+//   /wallet/streak        own participation streak, derived from the ledger (display only)
+//   /wallet/invite        own invite code + funnel + milestones; also advances referrals (SQL pays, idempotently)
+//   /wallet/invite/open   PUBLIC: counts a link open for a code (?code=)
+//   POST /wallet/invite/claim   add an invite code to a brand-new account
 const app = new Hono().basePath("/wallet");
 
 app.use("*", async (c, next) => {
@@ -27,6 +31,19 @@ app.notFound(() => json({ message: "Not found." }, 404));
 const enabled = async (supabase: ReturnType<typeof serviceClient>) => {
   const { data } = await supabase.from("shishi_config").select("value").eq("key", "economy_enabled").maybeSingle();
   return data?.value === true;
+};
+
+const advance = async (supabase: ReturnType<typeof serviceClient>, userId: number) => {
+  const { error } = await supabase.rpc("referral_advance_all", { p_user: userId });
+  if (error) console.error("[referral] advance failed", error.message);
+};
+
+const CLAIM_MSG: Record<string, string> = {
+  invalid_code: "That code doesn't match anyone.",
+  self_referral: "You can't use your own code.",
+  already_referred: "You've already added an invite code.",
+  not_eligible: "Invite codes can only be added in your first few days.",
+  inviter_ineligible: "That code can't be used.",
 };
 
 app.get("/", async (c) => {
@@ -66,6 +83,7 @@ app.get("/ledger", async (c) => {
     data: page.map((r: any) => ({
       id: r.id, kind: r.kind, source: r.source,
       available_change: r.avail_delta, pending_change: r.pend_delta,
+      rule_key: r.rule_key ?? null,
       label: r.rule_key ? (label.get(r.rule_key) ?? null) : null,
       created_at: r.created_at,
     })),
@@ -87,6 +105,53 @@ app.get("/leaderboard", async (c) => {
       avatar: resolveAvatarUrl(r.avatar), earned: Number(r.earned),
     })),
   });
+});
+
+app.get("/streak", async (c) => {
+  const supabase = serviceClient();
+  const userId = await requireAuth(c.req.raw, supabase);
+  await advance(supabase, userId);
+  const { data, error } = await supabase.rpc("shishi_streak", { p_user: userId });
+  if (error) throw error;
+  return json({ economy_enabled: await enabled(supabase), ...data });
+});
+
+app.get("/invite", async (c) => {
+  const supabase = serviceClient();
+  const userId = await requireAuth(c.req.raw, supabase);
+  await advance(supabase, userId);
+  const { data, error } = await supabase.rpc("referral_summary", { p_user: userId });
+  if (error) throw error;
+  const { data: ms } = await supabase.rpc("referral_milestone_progress", { p_user: userId });
+  const { data: cc } = await supabase.rpc("referral_can_claim", { p_user: userId });
+  return json({
+    economy_enabled: await enabled(supabase),
+    ...data,
+    can_claim: cc === true,
+    milestones: ms ?? { retained: 0, items: [] },
+    invitees: (data?.invitees ?? []).map((i: any) => ({ ...i, avatar: resolveAvatarUrl(i.avatar) })),
+  });
+});
+
+app.post("/invite/claim", async (c) => {
+  const supabase = serviceClient();
+  const userId = await requireAuth(c.req.raw, supabase);
+  const body = await c.req.json().catch(() => ({}));
+  const code = String(body?.code ?? "").toUpperCase().replace(/[^A-Z0-9]/g, "").slice(0, 16);
+  if (code.length < 4) return json({ message: "Enter a valid invite code." }, 422);
+  const { data, error } = await supabase.rpc("referral_claim", { p_user: userId, p_code: code });
+  if (error) throw error;
+  if (data?.claimed !== true) return json({ message: CLAIM_MSG[data?.reason] ?? "That code can't be used." }, 422);
+  return json({ claimed: true });
+});
+
+app.get("/invite/open", async (c) => {
+  const code = (c.req.query("code") ?? "").toUpperCase().replace(/[^A-Z0-9]/g, "").slice(0, 16);
+  if (code.length < 4) return json({ valid: false });
+  const supabase = serviceClient();
+  const { data, error } = await supabase.rpc("referral_open", { p_code: code });
+  if (error) console.error("[referral] open failed", error.message);
+  return json({ valid: data === true });
 });
 
 Deno.serve(app.fetch);
